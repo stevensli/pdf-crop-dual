@@ -29,6 +29,7 @@ cargo test -- --ignored     # 追加 e2e 全 74 页逐像素深检（约 18 秒�
 - 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径）、`rewrite.rs`（重写器分类/移位/回退）、`main_logic.rs`（收敛算法/传统方案内容流/页面框）
 - 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等；gs 缺失时 gs 依赖项自动跳过
 - 手工验证（调试用）：`gs -dNOPAUSE -dBATCH -sDEVICE=pgmraw -r72 -sOutputFile=/tmp/x-%d.pgm <file.pdf>`（72dpi 使 1px=1pt；PGM P5 头含 # 注释行需逐 token 跳过）；文本层用 `-sDEVICE=txtwrite`，过滤 `[ \t\r\n\x00-\x1f]` 后数码点。系统只有 gs，没有 pdftoppm
+- 页面结构调试工具见 `examples/README.md`
 
 ## 架构（src/main.rs 约 220 行 + src/lib.rs 约 2250 行）
 
