@@ -1,6 +1,6 @@
 //! 调试用：打印指定页各 Form XObject 的 BBox/Matrix，并用 Walk 量测其墨迹
 use lopdf::{Dictionary, Document, Object};
-use pdf_crop_dual::{clip_intervals_to_bbox, detect_gap, get_mediabox, page_resources_dict, Walk};
+use pdf_crop_dual::{detect_gap, get_mediabox, page_resources_dict, Walk};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
