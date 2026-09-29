@@ -188,7 +188,7 @@ fn 文本跨带回退() {
         500.0,
         100.0
     )
-    .is_none());
+    .is_err());
 }
 
 #[test]
@@ -196,9 +196,9 @@ fn 路径边界与跨带() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 左缘恰在 band_left+cut → 保守判跨带
-    assert!(rewrite_page(&doc, b"600 0 10 10 re f", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"600 0 10 10 re f", Some(res), 500.0, 100.0).is_err());
     // 横跨移除带
-    assert!(rewrite_page(&doc, b"500 0 100 10 re f", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"500 0 100 10 re f", Some(res), 500.0, 100.0).is_err());
     // 右侧可见区内 1pt
     let out = rewrite_page(&doc, b"601 0 10 10 re f", Some(res), 500.0, 100.0).expect("右 1pt");
     assert_ops(&out, &[eo("re", vec![501.0, 0.0, 10.0, 10.0]), eo("f", vec![])], "右 1pt");
@@ -223,7 +223,7 @@ fn 多子路径独立分类() {
         "混合子路径",
     );
     // 任一子路径跨带 → 整页回退
-    assert!(rewrite_page(&doc, b"100 0 10 10 re 550 0 10 10 re f", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"100 0 10 10 re 550 0 10 10 re f", Some(res), 500.0, 100.0).is_err());
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn Form跨带回退() {
     let res_id = doc.add_object(Object::Dictionary(res));
     let res = res_of(&doc, res_id);
     // 墨迹 [450,550] 跨 band [424,524)
-    assert!(rewrite_page(&doc, b"/FL Do", Some(res), 424.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"/FL Do", Some(res), 424.0, 100.0).is_err());
 }
 
 #[test]
@@ -554,17 +554,17 @@ fn 不支持语法回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 未知操作
-    assert!(rewrite_page(&doc, b"foo 1", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"foo 1", Some(res), 500.0, 100.0).is_err());
     // 内联图像
-    assert!(rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0).is_err());
     // BT 未闭合
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj", Some(res), 500.0, 100.0).is_err());
     // 文本块内 q/Q
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj q Q ET", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj q Q ET", Some(res), 500.0, 100.0).is_err());
     // 文本块内路径操作
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj 0 0 1 1 re ET", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj 0 0 1 1 re ET", Some(res), 500.0, 100.0).is_err());
     // 退化矩阵（det=0）下的右侧内容
-    assert!(rewrite_page(&doc, b"q 0 0 0 0 610 0 cm 0 0 10 10 re f Q", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"q 0 0 0 0 610 0 cm 0 0 10 10 re f Q", Some(res), 500.0, 100.0).is_err());
 }
 
 #[test]
@@ -623,7 +623,7 @@ fn Td落带内回退() {
     let res = res_of(&doc, res_id);
     // 新位置 100+400=500 == band_left，不满足严格不等式 → None
     assert!(rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 100 500 Tm 400 0 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .is_none());
+        .is_err());
 }
 
 #[test]
@@ -646,7 +646,7 @@ fn 文本左缘hi严格小于band_left() {
     );
     // 无字体信息：'AB' = 2em = 20pt → [480,500]，hi == band_left → 严格不等式不满足 → None
     assert!(rewrite_page(&doc, b"BT /F9 10 Tf 1 0 0 1 480 500 Tm (AB) Tj ET", Some(res), 500.0, 100.0)
-        .is_none());
+        .is_err());
 }
 
 #[test]
@@ -750,9 +750,9 @@ fn sh与BDC回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // sh（着色填充，未知操作）
-    assert!(rewrite_page(&doc, b"/P0 sh", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"/P0 sh", Some(res), 500.0, 100.0).is_err());
     // BDC 带名称操作数（不在允许列表）
-    assert!(rewrite_page(&doc, b"/MC BDC", Some(res), 500.0, 100.0).is_none());
+    assert!(rewrite_page(&doc, b"/MC BDC", Some(res), 500.0, 100.0).is_err());
 }
 
 #[test]
@@ -827,4 +827,34 @@ fn 重写输出与Walk口径一致() {
     let mut got = w2.intervals;
     got.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     assert_eq!(got, expected);
+}
+
+#[test]
+fn 回退时返回原因() {
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // 未知操作：原因含操作名
+    let e = rewrite_page(&doc, b"foo 1", Some(res), 500.0, 100.0).unwrap_err();
+    assert!(e.contains("foo"), "原因应含操作名: {}", e);
+    // 子路径跨带
+    let e = rewrite_page(&doc, b"600 0 10 10 re f", Some(res), 500.0, 100.0).unwrap_err();
+    assert!(e.contains("子路径横跨移除带"), "{}", e);
+    // 内联图像
+    let e = rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0)
+        .unwrap_err();
+    assert!(e.contains("内联图像"), "{}", e);
+    // BT 未闭合
+    let e = rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj", Some(res), 500.0, 100.0)
+        .unwrap_err();
+    assert!(e.contains("BT 未闭合"), "{}", e);
+    // 文本块内不支持的操作
+    let e = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 100 500 Td (A) Tj q Q ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .unwrap_err();
+    assert!(e.contains("文本块内不支持"), "{}", e);
 }

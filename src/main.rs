@@ -1,9 +1,11 @@
+use lopdf::content::Content;
 use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use std::env;
 
 use pdf_crop_dual::{
-    build_crop_content, build_form_stream, compute_cut, detect_gap, get_mediabox, get_resources,
-    page_resources_dict, register_form_xobject, rewrite_page, update_page_boxes, Walk,
+    build_crop_content, build_form_stream, build_summary, compute_cut, detect_gap, get_mediabox,
+    get_resources, page_resources_dict, register_form_xobject, rewrite_page, update_page_boxes,
+    PageOutcome, PageOutcomeKind, Walk,
 };
 
 fn main() {
@@ -39,8 +41,9 @@ fn main() {
     }
 
     // ---------- 第二遍：重建每页内容流 ----------
+    let mut outcomes: Vec<PageOutcome> = Vec::new();
     for plan in &plans {
-        rebuild_page(&mut doc, plan, cut);
+        outcomes.push(rebuild_page(&mut doc, plan, cut));
     }
 
     // 压缩并保存
@@ -48,6 +51,8 @@ fn main() {
     doc.save(&output_path).expect("保存 PDF 失败");
 
     println!("完成！输出文件: {}", output_path);
+    println!();
+    println!("{}", build_summary(gap_width, cut, pages.len(), &outcomes));
 }
 
 /// 解析命令行参数；数量或格式错误时打印用法并退出
@@ -127,8 +132,9 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> Option<PagePla
     })
 }
 
-/// 第二遍重建单页内容流；页面宽度过小或获取失败时跳过
-fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) {
+/// 第二遍重建单页内容流，返回该页处理结果（供总结输出）；
+/// 页面宽度过小或获取失败时跳过
+fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) -> PageOutcome {
     let PagePlan {
         page_num,
         page_id,
@@ -141,11 +147,16 @@ fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) {
     let total_width = x2 - x1;
 
     if total_width <= cut {
-        eprintln!(
-            "  跳过：页面宽度 ({:.1}) 小于等于移除宽度 ({:.1})",
+        let detail = format!(
+            "页面宽度 ({:.1}) 小于等于移除宽度 ({:.1})",
             total_width, cut
         );
-        return;
+        eprintln!("  跳过：{}", detail);
+        return PageOutcome {
+            page_num,
+            kind: PageOutcomeKind::Skipped,
+            detail: Some(detail),
+        };
     }
 
     // 移除区域：优先在检测到的真实空白内居中，否则退回页面对称
@@ -171,7 +182,15 @@ fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) {
     let page_obj = doc.get_object(page_id).expect("获取页面对象失败");
     let page_dict = match page_obj {
         Object::Dictionary(d) => d.clone(),
-        _ => return,
+        _ => {
+            let detail = "页面对象不是字典".to_string();
+            eprintln!("  跳过：{}", detail);
+            return PageOutcome {
+                page_num,
+                kind: PageOutcomeKind::Skipped,
+                detail: Some(detail),
+            };
+        }
     };
 
     // 获取原始页面内容流（已解码合并）
@@ -181,20 +200,34 @@ fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) {
     let resources = match get_resources(doc, &page_dict, page_id) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("  跳过：无法获取 Resources: {}", e);
-            return;
+            let detail = format!("无法获取 Resources: {}", e);
+            eprintln!("  跳过：{}", detail);
+            return PageOutcome {
+                page_num,
+                kind: PageOutcomeKind::Skipped,
+                detail: Some(detail),
+            };
         }
     };
 
     // 检测到空白时优先直接重写内容流：左侧原样、右侧物理左移 cut，内容只存在
-    // 一份且保留原有 Form 结构（格式保留式裁剪）；不可重写时回退传统方案
-    let rewritten = if gap.is_some() {
+    // 一份且保留原有 Form 结构（格式保留式裁剪）；重写失败或未检测到空白时回退传统方案
+    let mut rewritten: Option<Content> = None;
+    let mut fallback_reason = None;
+    if gap.is_some() {
         let res_dict = page_resources_dict(doc, &page_dict, page_id);
-        rewrite_page(doc, &original_content, res_dict, band_left, cut)
+        match rewrite_page(doc, &original_content, res_dict, band_left, cut) {
+            Ok(content) => rewritten = Some(content),
+            Err(reason) => {
+                eprintln!("  第 {} 页重写失败，回退传统方案：{}", page_num, reason);
+                fallback_reason = Some(reason);
+            }
+        }
     } else {
-        None
-    };
+        fallback_reason = Some("未检测到中间空白，按页面对称处理".to_string());
+    }
 
+    let used_rewrite = rewritten.is_some();
     let new_content = match rewritten {
         Some(content) => content,
         None => {
@@ -214,4 +247,18 @@ fn rebuild_page(doc: &mut Document, plan: &PagePlan, cut: f32) {
 
     // 更新页面字典：替换 Contents、MediaBox、CropBox
     update_page_boxes(doc, page_id, new_content_id, x1, y1, x2, y2, cut);
+
+    if used_rewrite {
+        PageOutcome {
+            page_num,
+            kind: PageOutcomeKind::Rewritten,
+            detail: None,
+        }
+    } else {
+        PageOutcome {
+            page_num,
+            kind: PageOutcomeKind::Fallback,
+            detail: fallback_reason,
+        }
+    }
 }

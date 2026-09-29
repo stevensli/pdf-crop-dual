@@ -14,26 +14,27 @@ cargo run -- <输入.pdf> <输出.pdf> <中间空白宽度(pt)>
 ```
 
 - `test.pdf` 是测试文件：74 页，页面 1008×661.5pt，每页由两个 504pt 的 Form XObject 组成（左栏英文、右栏中文，右栏经 `Matrix [1 0 0 1 504 0]` 定位）；第 30/48/74 页为空白页（无空白检测→传统方案）；左栏内容约 [72, 432]，右栏约 [566/576, 935–944]，真实空白带约 123–140pt
+- 成功保存输出后打印「处理总结」：总页数/重写/回退/跳过计数、**实际裁剪宽度**（指定值超过实际最窄空白时说明收敛）、回退页面逐页列出原因（`build_summary` 纯函数生成，原因文本来自重写器回退时记录的首个触发点）
 - 部分页的**页面级**内容流不止两个 `Do`，还含直接绘制的内容（重写器必须全部支持，见「第二遍」节）：语法高亮代码文本块（`Tf/Td/Tm/Tj` 混用 + 块内 `rg`/`g` 颜色操作、第 6/9 页块内还有 `i` 平坦度）、小路径装饰（圆形/数字字形，`m/l/c/h/f/S` + 嵌套 `q cm … cm … Q`）、`/TouchUp_TextEdit MP` 标记内容（第 6/9/46 页）
 - 测试套件见「测试与验证」节（tests/ 目录，`cargo test` 一键运行）
 
 ## 测试与验证
 
-测试全部位于 `tests/` 目录（src/ 内不含测试代码；测试所需的 lib 私有项已加 `pub`，main.rs 的 5 个纯函数已迁入 lib）：
+测试全部位于 `tests/` 目录（src/ 内不含测试代码；测试所需的 lib 私有项已加 `pub`，main.rs 的 6 个纯函数已迁入 lib）：
 
 ```bash
 cargo test                  # 全量：单元测试 + 集成测试（约 7 秒）
 cargo test -- --ignored     # 追加 e2e 全 74 页逐像素深检（约 18 秒）
 ```
 
-- 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径）、`rewrite.rs`（重写器分类/移位/回退）、`main_logic.rs`（收敛算法/传统方案内容流/页面框）
+- 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径）、`rewrite.rs`（重写器分类/移位/回退及回退原因）、`main_logic.rs`（收敛算法/总结文本/传统方案内容流/页面框）
 - 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等；gs 缺失时 gs 依赖项自动跳过
 - 手工验证（调试用）：`gs -dNOPAUSE -dBATCH -sDEVICE=pgmraw -r72 -sOutputFile=/tmp/x-%d.pgm <file.pdf>`（72dpi 使 1px=1pt；PGM P5 头含 # 注释行需逐 token 跳过）；文本层用 `-sDEVICE=txtwrite`，过滤 `[ \t\r\n\x00-\x1f]` 后数码点。系统只有 gs，没有 pdftoppm
 - 页面结构调试工具见 `examples/README.md`
 
-## 架构（src/main.rs 约 220 行 + src/lib.rs 约 2250 行）
+## 架构（src/main.rs 约 265 行 + src/lib.rs 约 2410 行）
 
-`main.rs` 的 `main()` 编排两遍算法：`parse_args` → 逐页 `scan_page`（第一遍）→ `compute_cut` → 逐页 `rebuild_page`（第二遍）→ 压缩保存。内容分析机制（`Walk`、词法器、字体宽度、`detect_gap`、重写器、对象访问助手）与 5 个纯函数（`compute_cut`/`build_form_stream`/`build_crop_content`/`register_form_xobject`/`update_page_boxes`，为测试迁入 lib）在 `lib.rs`，main 导入 `Walk`/`detect_gap`/`get_mediabox`/`get_resources`/`page_resources_dict`/`rewrite_page` 及上述 5 个纯函数，其余编排逻辑留在 main。
+`main.rs` 的 `main()` 编排两遍算法：`parse_args` → 逐页 `scan_page`（第一遍）→ `compute_cut` → 逐页 `rebuild_page`（第二遍，每页返回 `PageOutcome`）→ 压缩保存 → 打印 `build_summary` 总结。内容分析机制（`Walk`、词法器、字体宽度、`detect_gap`、重写器、对象访问助手）与 6 个纯函数（`compute_cut`/`build_summary`/`build_form_stream`/`build_crop_content`/`register_form_xobject`/`update_page_boxes`，为测试迁入 lib）在 `lib.rs`，main 导入 `Walk`/`detect_gap`/`get_mediabox`/`get_resources`/`page_resources_dict`/`rewrite_page`/`build_summary` 及上述 6 个纯函数与 `PageOutcome`/`PageOutcomeKind`，其余编排逻辑留在 main。
 
 **第一遍：空白检测（`scan_page`）**
 - 每页取合并内容流（`doc.get_page_content`）与 Resources，`Walk` 遍历内容流收集墨迹 x 区间
@@ -51,6 +52,7 @@ cargo test -- --ignored     # 追加 e2e 全 74 页逐像素深检（约 18 秒�
 - **路径**：按子路径累积（`m`/`re` 起新子路径），终结操作（S/f/…/W/n）时逐子路径分类，右侧子路径的构造坐标加操作空间平移 `(-cut·ctm.d/det, cut·ctm.b/det)`；`h` 不增点
 - 文本块内允许颜色/线条外观/平坦度/渲染模式/标记内容操作（`g/rg/i/Tr/Ts/MP/…`）原样入缓冲；**ET 必须发射**（历史 bug：漏发 ET 使 gs 把后续路径操作当作文本对象内操作而丢弃绘制）
 - 回退触发：内联图像 BI、未知操作（含带字典操作数的 BDC/DP/sh，词法器无法重发字典）、块内 cm/q/Q/BT、任何范围跨带、退化矩阵、BT 未闭合
+- 回退时 `rewrite_page` 返回 `Err(原因)`：各触发点经 `note_reason` 记录**首个**失败点（含具体坐标/带范围，如「子路径横跨移除带：x=[lo, hi]，带=[l, r]」），供总结输出
 - 重写成功时不创建/注册任何 Form XObject，直接以重写结果为新 `Contents`
 
 *路径 B（回退）：传统 clip 方案*
@@ -59,6 +61,8 @@ cargo test -- --ignored     # 追加 e2e 全 74 页逐像素深检（约 18 秒�
 - 输出内容存在两份（clip 隐藏一半），文本层 2×——仅作回退，检测到空白的页面应尽量走路径 A
 
 两条路径共用 `update_page_boxes`：更新页面 `Contents`/`MediaBox`/`CropBox`（新宽 `x2-cut`），删除 `TrimBox`/`BleedBox`/`ArtBox`，最后 `doc.compress()` + `save`。移除带位置：检测到空白时居中于检测到的空白带；未检测到时退回页面对称（以页面中心为心）。
+
+**处理总结**：`rebuild_page` 每页返回 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因），main 收集后在「完成」消息后打印 `build_summary` 文本：总页数/各类计数、实际裁剪宽度（指定值超过实际最窄空白时注明收敛）、回退页与跳过页逐页列出原因（未检测到空白的回退页原因为「未检测到中间空白，按页面对称处理」）。
 
 ## 关键不变量（历史 bug 根因，改动时务必保持）
 

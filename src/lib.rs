@@ -1316,15 +1316,19 @@ pub fn detect_gap(intervals: &[(f32, f32)], x1: f32, x2: f32) -> Option<(f32, f3
 //                                 band_left + cut 开始，与 clip 裁剪区一致）
 //   跨越移除带                  → 返回 None（调用方回退 clip 方案）
 
-/// 重写页面级内容流；遇到超出支持范围的语法返回 None
+/// 重写页面级内容流；遇到超出支持范围的语法返回 Err（回退原因，供 CLI 总结输出）
 pub fn rewrite_page<'a>(
     doc: &'a Document,
     content: &[u8],
     res: Option<&'a Dictionary>,
     band_left: f32,
     cut: f32,
-) -> Option<Content> {
-    Rewriter::new(doc, res, band_left, cut).run(content)
+) -> Result<Content, String> {
+    let mut r = Rewriter::new(doc, res, band_left, cut);
+    match r.run(content) {
+        Some(c) => Ok(c),
+        None => Err(r.reason.take().unwrap_or_else(|| "未知原因".into())),
+    }
 }
 
 struct Rewriter<'a> {
@@ -1354,6 +1358,8 @@ struct Rewriter<'a> {
     preamble: Vec<Operation>,
     subpaths: Vec<Subpath>,
     cur: Option<Subpath>,
+    // 回退原因（首个触发的失败点写入，run 返回 None 时由 rewrite_page 取走）
+    reason: Option<String>,
 }
 
 struct Subpath {
@@ -1386,6 +1392,14 @@ impl<'a> Rewriter<'a> {
             preamble: Vec::new(),
             subpaths: Vec::new(),
             cur: None,
+            reason: None,
+        }
+    }
+
+    /// 记录回退原因（若尚未记录），供 rewrite_page 在 run 返回 None 时取走
+    fn note_reason(&mut self, reason: String) {
+        if self.reason.is_none() {
+            self.reason = Some(reason);
         }
     }
 
@@ -1397,10 +1411,11 @@ impl<'a> Rewriter<'a> {
                 Some(Item::Val(v)) => operands.push(v),
                 Some(Item::Op(op)) => {
                     if op == "BI" {
-                        return None; // 内联图像不支持
+                        self.note_reason("内联图像不支持".into());
+                        return None;
                     }
                     if !self.exec(&op, &operands) {
-                        return None;
+                        return None; // 原因已由 exec 及其分派记录
                     }
                     operands.clear();
                 }
@@ -1408,7 +1423,8 @@ impl<'a> Rewriter<'a> {
             }
         }
         if self.in_text {
-            return None; // BT 未闭合
+            self.note_reason("BT 未闭合".into());
+            return None;
         }
         // 无绘制操作的残留路径构造不产生墨迹，原样通过
         for o in self.preamble.drain(..) {
@@ -1438,7 +1454,10 @@ impl<'a> Rewriter<'a> {
                     self.block.push(self.op_from(op, args));
                     true
                 }
-                _ => false,
+                _ => {
+                    self.note_reason(format!("文本块内不支持的操作 {}", op));
+                    false
+                }
             };
         }
         match op {
@@ -1467,7 +1486,11 @@ impl<'a> Rewriter<'a> {
                 self.emit(op, args);
                 true
             }
-            _ => false, // 未知操作无法确定墨迹范围 → 回退
+            _ => {
+                // 未知操作无法确定墨迹范围 → 回退
+                self.note_reason(format!("未知操作 {}", op));
+                false
+            }
         }
     }
 
@@ -1638,13 +1661,17 @@ impl<'a> Rewriter<'a> {
         let ptm = Mat::mul(new_tlm, self.ctm);
         let s_t = match self.side_of_x(ptm.e) {
             Some(s) => s,
-            None => return false,
+            None => {
+                self.note_reason(format!("Tm 文本原点 x={:.1} 落在移除带内", ptm.e));
+                return false;
+            }
         };
         let (de, df) = if s_t == 0.0 {
             (0.0, 0.0)
         } else {
             let det = self.ctm.a * self.ctm.d - self.ctm.b * self.ctm.c;
             if det.abs() < 1e-9 {
+                self.note_reason("Tm: CTM 退化".into());
                 return false;
             }
             (s_t * self.ctm.d / det, -s_t * self.ctm.b / det)
@@ -1695,7 +1722,13 @@ impl<'a> Rewriter<'a> {
             self.tlm.f + tx * self.tlm.b + ty * self.tlm.d,
         );
         let ptm = Mat::mul(new_tlm, self.ctm);
-        let s_t = self.side_of_x(ptm.e)?;
+        let s_t = match self.side_of_x(ptm.e) {
+            Some(s) => s,
+            None => {
+                self.note_reason(format!("行移动后文本原点 x={:.1} 落在移除带内", ptm.e));
+                return None;
+            }
+        };
         let s_p = self.last_side.unwrap_or(0.0);
         let delta = s_t - s_p;
         let r = if delta == 0.0 {
@@ -1703,6 +1736,7 @@ impl<'a> Rewriter<'a> {
         } else {
             let det = ptm.a * ptm.d - ptm.b * ptm.c;
             if det.abs() < 1e-9 {
+                self.note_reason("行移动: CTM 退化".into());
                 return None;
             }
             (delta * ptm.d / det, -delta * ptm.b / det)
@@ -1721,11 +1755,15 @@ impl<'a> Rewriter<'a> {
         let ptm = Mat::mul(self.tlm, self.ctm);
         let s_t = match self.side_of_x(ptm.e) {
             Some(s) => s,
-            None => return false,
+            None => {
+                self.note_reason(format!("文本块当前位置 x={:.1} 落在移除带内", ptm.e));
+                return false;
+            }
         };
         if s_t < 0.0 {
             let det = ptm.a * ptm.d - ptm.b * ptm.c;
             if det.abs() < 1e-9 {
+                self.note_reason("文本块定位: CTM 退化".into());
                 return false;
             }
             let (de, df) = (s_t * ptm.d / det, -s_t * ptm.b / det);
@@ -1752,6 +1790,13 @@ impl<'a> Rewriter<'a> {
         let x1 = x0 + adv * ptm.a;
         let (lo, hi) = (x0.min(x1), x0.max(x1));
         if !(hi < self.band_left || lo > self.band_left + self.cut) {
+            self.note_reason(format!(
+                "文本横跨移除带：x=[{:.1}, {:.1}]，带=[{:.1}, {:.1}]",
+                lo,
+                hi,
+                self.band_left,
+                self.band_left + self.cut
+            ));
             return false;
         }
         if adv != 0.0 {
@@ -1879,11 +1924,21 @@ impl<'a> Rewriter<'a> {
                 shift = true;
                 continue;
             }
-            return false; // 子路径跨越移除带
+            self.note_reason(format!(
+                "子路径横跨移除带：x=[{:.1}, {:.1}]，带=[{:.1}, {:.1}]",
+                lo,
+                hi,
+                self.band_left,
+                self.band_left + self.cut
+            ));
+            return false;
         }
         let wv = match (shift, self.shift_vec()) {
             (true, Some(w)) => w,
-            (true, None) => return false,
+            (true, None) => {
+                self.note_reason("路径移位: CTM 退化".into());
+                return false;
+            }
             (false, _) => (0.0, 0.0),
         };
         for o in self.preamble.drain(..) {
@@ -1998,7 +2053,10 @@ impl<'a> Rewriter<'a> {
         } else if lo > self.band_left + self.cut {
             let wv = match self.shift_vec() {
                 Some(w) => w,
-                None => return false,
+                None => {
+                    self.note_reason("Do 移位: CTM 退化".into());
+                    return false;
+                }
             };
             self.out.push(Operation::new("q", vec![]));
             self.out.push(Operation::new(
@@ -2016,6 +2074,22 @@ impl<'a> Rewriter<'a> {
             self.out.push(Operation::new("Q", vec![]));
             true
         } else {
+            let name = args
+                .iter()
+                .rev()
+                .find_map(|v| match v {
+                    Val::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.note_reason(format!(
+                "XObject「{}」墨迹横跨移除带：x=[{:.1}, {:.1}]，带=[{:.1}, {:.1}]",
+                name,
+                lo,
+                hi,
+                self.band_left,
+                self.band_left + self.cut
+            ));
             false
         }
     }
@@ -2110,6 +2184,89 @@ pub fn compute_cut(gaps: &[Option<(f32, f32)>], gap_width: f32) -> Result<(f32, 
         return Err("空白宽度必须大于 1 pt，且页面需存在足够的中间空白".into());
     }
     Ok((cut, min_detected))
+}
+
+// ===================== 处理结果总结（供 CLI 输出） =====================
+
+/// 单页处理结果类别
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageOutcomeKind {
+    /// 路径 A：格式保留式重写成功（内容一份）
+    Rewritten,
+    /// 路径 B：传统 clip 方案（重写失败回退，或未检测到空白按对称处理）
+    Fallback,
+    /// 跳过未处理（页面过窄、Resources 不可用等）
+    Skipped,
+}
+
+/// 单页处理结果（第二遍产物，供总结输出）
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageOutcome {
+    pub page_num: u32,
+    pub kind: PageOutcomeKind,
+    /// Fallback：回退原因；Skipped：跳过原因；Rewritten：None
+    pub detail: Option<String>,
+}
+
+/// 汇总处理结果，生成总结文本（纯函数，便于测试）
+/// 着重说明：实际裁剪宽度（及是否相对指定值收敛）、回退页面及原因、跳过页面
+pub fn build_summary(
+    requested: f32,
+    cut: f32,
+    total_pages: usize,
+    outcomes: &[PageOutcome],
+) -> String {
+    let rewritten = outcomes
+        .iter()
+        .filter(|o| o.kind == PageOutcomeKind::Rewritten)
+        .count();
+    let fallback = outcomes
+        .iter()
+        .filter(|o| o.kind == PageOutcomeKind::Fallback)
+        .count();
+    let skipped = outcomes
+        .iter()
+        .filter(|o| o.kind == PageOutcomeKind::Skipped)
+        .count();
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("========== 处理总结 ==========".into());
+    lines.push(format!(
+        "总页数: {} | 重写成功: {} | 回退传统方案: {} | 跳过: {}",
+        total_pages, rewritten, fallback, skipped
+    ));
+    if cut < requested - 0.005 {
+        lines.push(format!(
+            "实际裁剪宽度: {:.1} pt（指定 {:.1} pt，因超过实际最窄空白而收敛）",
+            cut, requested
+        ));
+    } else {
+        lines.push(format!("实际裁剪宽度: {:.1} pt（指定值全部应用）", cut));
+    }
+
+    if fallback > 0 {
+        lines.push(
+            "以下页面回退传统方案（内容存在两份，文本层 ×2，编辑工具中段落可能被拆块）:".into(),
+        );
+        for o in outcomes.iter().filter(|o| o.kind == PageOutcomeKind::Fallback) {
+            lines.push(format!(
+                "  - 第 {} 页: {}",
+                o.page_num,
+                o.detail.as_deref().unwrap_or("未知原因")
+            ));
+        }
+    }
+    if skipped > 0 {
+        lines.push("以下页面被跳过:".into());
+        for o in outcomes.iter().filter(|o| o.kind == PageOutcomeKind::Skipped) {
+            lines.push(format!(
+                "  - 第 {} 页: {}",
+                o.page_num,
+                o.detail.as_deref().unwrap_or("未知原因")
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// 构建封装原页面内容的 Form XObject 流（BBox = 原页面框，Resources 从页复制）

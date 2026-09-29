@@ -8,8 +8,9 @@ use common::{assert_ops, eo, page_tree};
 use lopdf::content::Operation;
 use lopdf::{dictionary, Dictionary, Document, Object, StringFormat};
 use pdf_crop_dual::{
-    add_to_real, build_crop_content, build_form_stream, compute_cut, register_form_xobject,
-    shift_path_op, update_page_boxes, val_to_obj, Val,
+    add_to_real, build_crop_content, build_form_stream, build_summary, compute_cut,
+    register_form_xobject, shift_path_op, update_page_boxes, val_to_obj, PageOutcome,
+    PageOutcomeKind, Val,
 };
 
 // ===================== compute_cut =====================
@@ -63,6 +64,78 @@ fn compute_cut最小空白过窄报错() {
     let gaps = vec![Some((100.0, 100.5))];
     let e = compute_cut(&gaps, 5.0).unwrap_err();
     assert!(e.contains("空白宽度必须大于 1 pt"), "{e}");
+}
+
+// ===================== build_summary =====================
+
+fn outcome(page: u32, kind: PageOutcomeKind, detail: &str) -> PageOutcome {
+    PageOutcome {
+        page_num: page,
+        kind,
+        detail: if detail.is_empty() { None } else { Some(detail.to_string()) },
+    }
+}
+
+#[test]
+fn build_summary全成功无收敛() {
+    let outcomes = vec![
+        outcome(1, PageOutcomeKind::Rewritten, ""),
+        outcome(2, PageOutcomeKind::Rewritten, ""),
+    ];
+    let s = build_summary(80.0, 80.0, 2, &outcomes);
+    assert!(
+        s.contains("总页数: 2 | 重写成功: 2 | 回退传统方案: 0 | 跳过: 0"),
+        "{}",
+        s
+    );
+    assert!(s.contains("实际裁剪宽度: 80.0 pt（指定值全部应用）"), "{}", s);
+    // 无回退/跳过时不列明细小节
+    assert!(!s.contains("以下页面回退传统方案"), "{}", s);
+    assert!(!s.contains("以下页面被跳过"), "{}", s);
+}
+
+#[test]
+fn build_summary收敛提示() {
+    let outcomes = vec![outcome(1, PageOutcomeKind::Rewritten, "")];
+    let s = build_summary(300.0, 116.3, 1, &outcomes);
+    assert!(
+        s.contains("实际裁剪宽度: 116.3 pt（指定 300.0 pt，因超过实际最窄空白而收敛）"),
+        "{}",
+        s
+    );
+}
+
+#[test]
+fn build_summary列出回退与跳过及原因() {
+    let outcomes = vec![
+        outcome(1, PageOutcomeKind::Rewritten, ""),
+        outcome(12, PageOutcomeKind::Fallback, "XObject「Fm0」墨迹横跨移除带"),
+        outcome(30, PageOutcomeKind::Fallback, "未检测到中间空白，按页面对称处理"),
+        outcome(99, PageOutcomeKind::Skipped, "页面宽度 (100.0) 小于等于移除宽度 (116.3)"),
+    ];
+    let s = build_summary(116.3, 116.3, 100, &outcomes);
+    assert!(
+        s.contains("总页数: 100 | 重写成功: 1 | 回退传统方案: 2 | 跳过: 1"),
+        "{}",
+        s
+    );
+    assert!(
+        s.contains("以下页面回退传统方案（内容存在两份，文本层 ×2，编辑工具中段落可能被拆块）:"),
+        "{}",
+        s
+    );
+    assert!(s.contains("- 第 12 页: XObject「Fm0」墨迹横跨移除带"), "{}", s);
+    assert!(s.contains("- 第 30 页: 未检测到中间空白，按页面对称处理"), "{}", s);
+    assert!(s.contains("以下页面被跳过:"), "{}", s);
+    assert!(
+        s.contains("- 第 99 页: 页面宽度 (100.0) 小于等于移除宽度 (116.3)"),
+        "{}",
+        s
+    );
+    // 回退明细按页码顺序出现
+    let i12 = s.find("第 12 页").unwrap();
+    let i30 = s.find("第 30 页").unwrap();
+    assert!(i12 < i30);
 }
 
 // ===================== build_form_stream =====================
