@@ -522,6 +522,34 @@ fn 块内颜色状态操作原样保留() {
 }
 
 #[test]
+fn 块外颜色操作原样通过() {
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // 文本块外的 6 类颜色操作不产生墨迹，原样通过且不触发回退，不影响后续路径分类
+    let out = rewrite_page(
+        &doc,
+        b"0 0 1 rg 0.5 G 0 1 0 0 k 1 0 0 0 RG 0.3 g 610 0 10 10 re f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写");
+    assert_ops(
+        &out,
+        &[
+            eo("rg", vec![0.0, 0.0, 1.0]),
+            eo("G", vec![0.5]),
+            eo("k", vec![0.0, 1.0, 0.0, 0.0]),
+            eo("RG", vec![1.0, 0.0, 0.0, 0.0]),
+            eo("g", vec![0.3]),
+            eo("re", vec![510.0, 0.0, 10.0, 10.0]),
+            eo("f", vec![]),
+        ],
+        "块外颜色操作",
+    );
+}
+
+#[test]
 fn 不支持语法回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);

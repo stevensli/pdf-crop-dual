@@ -1462,8 +1462,8 @@ impl<'a> Rewriter<'a> {
             }
             "Do" => self.exec_do(args),
             "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "gs" | "CS" | "cs" | "SC" | "sc" | "SCN"
-            | "scn" | "MP" | "BMC" | "EMC" => {
-                // 状态类与标记内容操作不产生墨迹，原样通过
+            | "scn" | "g" | "G" | "rg" | "RG" | "k" | "K" | "MP" | "BMC" | "EMC" => {
+                // 颜色/线条外观等状态类与标记内容操作不产生墨迹，原样通过
                 self.emit(op, args);
                 true
             }
