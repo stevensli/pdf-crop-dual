@@ -148,6 +148,32 @@ pub fn page_tree(
     (page_id, parent_id)
 }
 
+/// 在现有 Resources 对象上构造完整页树「Catalog → Pages → 单页」（lopdf 的
+/// get_pages 经 trailer Root 定位），页的 /Resources 指向给定对象；返回 page_id。
+/// DescendGuard 的逐页可达性分析依赖页树，下探相关单元测试须先经此挂上页面
+pub fn attach_single_page(doc: &mut Document, res_id: ObjectId) -> ObjectId {
+    let (page_id, parent_id) = page_tree(
+        doc,
+        dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(1008),
+                Object::Integer(661),
+            ],
+            "Resources" => Object::Reference(res_id),
+        },
+        Dictionary::new(),
+    );
+    let catalog_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(parent_id),
+    }));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    page_id
+}
+
 // ===================== gs 渲染 =====================
 
 /// 探测 gs 是否可用（部分 shell 下 which 结果不可靠，直接执行探测）

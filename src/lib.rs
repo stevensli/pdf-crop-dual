@@ -3,6 +3,7 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// 单个流解压后大小上限（防解压炸弹），沿用 lopdf 默认值；
 /// 超限的流解压失败，按既有的「跳过/原样通过」路径降级处理
@@ -117,8 +118,8 @@ fn find_xobject<'a>(
 }
 
 /// 统计某对象在全文档中被引用的次数（深度扫描所有对象值，深度上限 16 防环）。
-/// 内层 Form 就地重写的安全守卫用：引用计数必须恰为 1（仅被一处 Resources
-/// 引用），重写才不会波及其他页面
+/// 单次查询的通用助手；下探守卫的批量查询请用 `DescendGuard`（一次构建、O(1)
+/// 查询，且含跨页可达性分析——引用计数挡不住「共享 Resources 字典」场景）
 pub fn count_references(doc: &Document, target: ObjectId) -> usize {
     fn walk(o: &Object, target: ObjectId, depth: usize) -> usize {
         if depth > 16 {
@@ -133,6 +134,122 @@ pub fn count_references(doc: &Document, target: ObjectId) -> usize {
         }
     }
     doc.objects.values().map(|o| walk(o, target, 0)).sum()
+}
+
+/// 下探安全守卫数据：全文档引用计数 + 逐页 Resources 可达计数。
+///
+/// 旧实现在 `descend_form` 中对下探链每个 Form 各跑一次 `count_references`
+/// （全量深扫 doc.objects），守卫成本 O(链长 × 全文档对象数)，对「每页都
+/// 系统性下探」的文档急剧劣化；且引用计数只回答「被引用几次」，回答不了
+/// 「其他页面能否也到达它」——Form 仅被一个被多页共享（或经 /Pages 继承）
+/// 的 Resources 字典引用时计数仍为 1，守卫放行，就地重写会污染其他页面。
+///
+/// `DescendGuard` 构建时一次完成两项分析：
+/// - `ref_counts`：深扫全部对象，统计每个对象的 Reference 出现次数
+///   （深度上限 16 防环，与 `count_references` 口径一致）
+/// - `reach_pages`：对每页沿有效 Resources 树（含 /Pages 继承）收集可达
+///   对象 ID 集合（递归进入带自身 /Resources 的嵌套 Form，深度上限 16），
+///   统计每个对象「可达它的页面数」。可达页面数 = 1 的 Form 仅被该页渲染，
+///   就地重写才不会波及其他页面
+///
+/// CLI 并行阶段经 `OnceLock` 只构建一次、跨页共享（无下探的文档不付构建
+/// 成本）；守卫查询 O(1)。
+pub struct DescendGuard {
+    /// 全文档中每个对象的 Reference 出现次数
+    ref_counts: HashMap<ObjectId, usize>,
+    /// 对象 ID → 有效 Resources 树可达该对象的页面数
+    reach_pages: HashMap<ObjectId, u32>,
+}
+
+impl DescendGuard {
+    /// 构建：一遍引用计数深扫 + 逐页 Resources 树可达性收集
+    pub fn build(doc: &Document) -> Self {
+        let mut ref_counts: HashMap<ObjectId, usize> = HashMap::new();
+        for o in doc.objects.values() {
+            count_walk(o, &mut ref_counts, 0);
+        }
+        let mut reach_pages: HashMap<ObjectId, u32> = HashMap::new();
+        for &page_id in doc.get_pages().values() {
+            let page_dict = match doc.get_object(page_id) {
+                Ok(Object::Dictionary(d)) => d,
+                _ => continue,
+            };
+            let mut reach: HashSet<ObjectId> = HashSet::new();
+            if let Some(res) = page_resources_dict(doc, page_dict, page_id) {
+                collect_reach(doc, res, &mut reach, 0);
+            }
+            for id in reach {
+                *reach_pages.entry(id).or_insert(0) += 1;
+            }
+        }
+        DescendGuard {
+            ref_counts,
+            reach_pages,
+        }
+    }
+
+    /// 目标对象在全文档中的引用次数（O(1)）
+    pub fn ref_count(&self, id: ObjectId) -> usize {
+        self.ref_counts.get(&id).copied().unwrap_or(0)
+    }
+
+    /// 有效 Resources 树可达目标对象的页面数（O(1)）；0 表示任何页都不可达
+    /// （页树缺失或对象为孤儿）
+    pub fn page_count(&self, id: ObjectId) -> u32 {
+        self.reach_pages.get(&id).copied().unwrap_or(0)
+    }
+}
+
+/// 引用计数深扫：每遇到一个 Object::Reference 计数 +1（深度上限 16 防环）
+fn count_walk(o: &Object, counts: &mut HashMap<ObjectId, usize>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match o {
+        Object::Reference(r) => *counts.entry(*r).or_insert(0) += 1,
+        Object::Dictionary(d) => d.iter().for_each(|(_, v)| count_walk(v, counts, depth + 1)),
+        Object::Array(a) => a.iter().for_each(|v| count_walk(v, counts, depth + 1)),
+        Object::Stream(s) => s
+            .dict
+            .iter()
+            .for_each(|(_, v)| count_walk(v, counts, depth + 1)),
+        _ => {}
+    }
+}
+
+/// 收集 Resources 树可达的对象 ID：/XObject 条目逐一记入，目标为 Form（带
+/// 自身 /Resources）时递归其 Resources 子树。`reach` 兼作 visited 集（防环、
+/// 防重复展开）；深度上限 16 与引用计数口径一致，防病理深嵌套爆栈。
+/// 注意这是过近似（同一 Form 经不同调用点可能继承不同 Resources，此处取并集）
+/// ——对守卫而言过近似是安全方向（宁可多回退）
+fn collect_reach(doc: &Document, res: &Dictionary, reach: &mut HashSet<ObjectId>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let xo: &Dictionary = match res.get(b"XObject") {
+        Ok(Object::Dictionary(d)) => d,
+        Ok(Object::Reference(id)) => match doc.get_object(*id).ok().and_then(obj_dict) {
+            Some(d) => d,
+            None => return,
+        },
+        _ => return,
+    };
+    for (_, entry) in xo.iter() {
+        let id = match entry {
+            Object::Reference(id) => *id,
+            _ => continue,
+        };
+        if !reach.insert(id) {
+            continue;
+        }
+        let st = match doc.get_object(id) {
+            Ok(Object::Stream(st)) => st,
+            _ => continue,
+        };
+        if let Some(fres) = sub_dict(doc, &st.dict, b"Resources") {
+            collect_reach(doc, fres, reach, depth + 1);
+        }
+    }
 }
 
 // ===================== 内容范围扫描 =====================
@@ -1244,14 +1361,24 @@ impl<'a> Walk<'a> {
         };
         let subtype = d.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
         match subtype {
-            Some(s) if s == b"Form" => self.walk_form(id, obj, d, depth),
+            Some(s) if s == b"Form" => self.walk_form(id, obj, d, resources, depth),
             Some(s) if s == b"Image" => self.emit_image_extent(d),
             _ => {}
         }
     }
 
-    /// Form XObject：深度/环检查 → 保存图形状态 → 递归 walk → 恢复 → 区间按 BBox 裁剪
-    fn walk_form(&mut self, id: ObjectId, obj: &'a Object, d: &'a Dictionary, depth: usize) {
+    /// Form XObject：深度/环检查 → 保存图形状态 → 递归 walk → 恢复 → 区间按 BBox 裁剪。
+    /// `caller_res` 为 Do 调用点生效的 Resources：Form 无自身 /Resources 时回退使用
+    /// （PDF 规范的 Form 资源继承规则——阅读器按调用方资源解析其中嵌套 Do 与字体；
+    /// 重写器 `do_form` 同口径，两侧量测必须一致）
+    fn walk_form(
+        &mut self,
+        id: ObjectId,
+        obj: &'a Object,
+        d: &'a Dictionary,
+        caller_res: Option<&'a Dictionary>,
+        depth: usize,
+    ) {
         if depth >= 8 || !self.seen_forms.insert(id) {
             return;
         }
@@ -1263,7 +1390,7 @@ impl<'a> Walk<'a> {
             .and_then(|o| o.as_array().ok())
             .and_then(|a| nums_at(a, 4))
             .and_then(|v| v.try_into().ok());
-        let form_res = sub_dict(self.doc, d, b"Resources");
+        let form_res = sub_dict(self.doc, d, b"Resources").or(caller_res);
         let data = match obj.as_stream().ok().and_then(|st| {
             st.decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
                 .ok()
@@ -1358,7 +1485,9 @@ pub struct RewriteOutcome {
     pub form_updates: Vec<(ObjectId, Vec<u8>)>,
 }
 
-/// 重写页面级内容流；遇到超出支持范围的语法返回 Err（回退原因，供 CLI 总结输出）
+/// 重写页面级内容流；遇到超出支持范围的语法返回 Err（回退原因，供 CLI 总结输出）。
+/// 守卫数据（`DescendGuard`）在内部构建——单页/测试入口；多页并行场景应预先
+/// 构建一次并经 `rewrite_page_with_guard` 共享，避免每个下探页重复全档扫描
 pub fn rewrite_page<'a>(
     doc: &'a Document,
     content: &[u8],
@@ -1366,7 +1495,22 @@ pub fn rewrite_page<'a>(
     band_left: f32,
     cut: f32,
 ) -> Result<RewriteOutcome, String> {
-    let mut r = Rewriter::new(doc, res, band_left, cut);
+    let guard = OnceLock::new();
+    rewrite_page_with_guard(doc, content, res, band_left, cut, &guard)
+}
+
+/// 重写页面级内容流（传入守卫数据单元格）：下探守卫依赖全文档引用计数与
+/// 逐页 Resources 可达性分析，经 `OnceLock` 跨页共享——首次真正下探时才构建，
+/// 无下探的文档不付构建成本（CLI 并行阶段共享同一单元格，只构建一次）
+pub fn rewrite_page_with_guard<'a>(
+    doc: &'a Document,
+    content: &[u8],
+    res: Option<&'a Dictionary>,
+    band_left: f32,
+    cut: f32,
+    guard: &'a OnceLock<DescendGuard>,
+) -> Result<RewriteOutcome, String> {
+    let mut r = Rewriter::new(doc, res, band_left, cut, guard);
     let mut ctx = DescentCtx::default();
     match r.run(content, &mut ctx) {
         Some(c) => Ok(RewriteOutcome {
@@ -1391,6 +1535,9 @@ struct DescentCtx {
 struct Rewriter<'a> {
     doc: &'a Document,
     res: Option<&'a Dictionary>,
+    // 下探安全守卫数据单元格（全文档引用计数 + 逐页 Resources 可达计数），
+    // 跨页共享；首次真正下探时惰性构建
+    guard: &'a OnceLock<DescendGuard>,
     band_left: f32,
     cut: f32,
     out: Vec<Operation>,
@@ -1429,10 +1576,17 @@ struct Subpath {
 }
 
 impl<'a> Rewriter<'a> {
-    fn new(doc: &'a Document, res: Option<&'a Dictionary>, band_left: f32, cut: f32) -> Self {
+    fn new(
+        doc: &'a Document,
+        res: Option<&'a Dictionary>,
+        band_left: f32,
+        cut: f32,
+        guard: &'a OnceLock<DescendGuard>,
+    ) -> Self {
         Rewriter {
             doc,
             res,
+            guard,
             band_left,
             cut,
             out: Vec::new(),
@@ -1511,8 +1665,8 @@ impl<'a> Rewriter<'a> {
                 "ET" | "Tm" | "Td" | "TD" | "T*" | "TL" | "Tw" | "Tc" | "Tz" | "Tf" | "Tj"
                 | "TJ" | "'" | "\"" => self.exec_text(op, args),
                 "g" | "G" | "rg" | "RG" | "k" | "K" | "sc" | "SC" | "scn" | "SCN" | "cs" | "CS"
-                | "gs" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "Tr" | "Ts" | "MP" | "BMC"
-                | "EMC" => {
+                | "gs" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "Tr" | "Ts" | "MP" | "EMC" => {
+                    // BMC 不在此列：带字典操作数，词法器无法重发（同 BDC/DP/sh → 回退）
                     self.block.push(self.op_from(op, args));
                     true
                 }
@@ -1543,8 +1697,10 @@ impl<'a> Rewriter<'a> {
             }
             "Do" => self.exec_do(args, ctx),
             "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "gs" | "CS" | "cs" | "SC" | "sc" | "SCN"
-            | "scn" | "g" | "G" | "rg" | "RG" | "k" | "K" | "MP" | "BMC" | "EMC" => {
-                // 颜色/线条外观等状态类与标记内容操作不产生墨迹，原样通过
+            | "scn" | "g" | "G" | "rg" | "RG" | "k" | "K" | "MP" | "EMC" => {
+                // 颜色/线条外观等状态类与标记内容操作不产生墨迹，原样通过。
+                // BMC 不在此列：带字典操作数，词法器无法重发（同 BDC/DP/sh → 回退）；
+                // 裸重发 BMC 会使输出 PDF 非法（gs 报缺操作数、Acrobat 可能拒渲）
                 self.emit(op, args);
                 true
             }
@@ -1680,7 +1836,12 @@ impl<'a> Rewriter<'a> {
             "\"" => {
                 let (tw, tc, s) = match (Walk::num(args, 0), Walk::num(args, 1), args.get(2)) {
                     (Some(tw), Some(tc), Some(Val::Str(s))) => (tw, tc, s),
-                    _ => return false,
+                    _ => {
+                        // 畸形操作数（aw/ac 缺失或第三操作数非字符串）：记录具体
+                        // 原因，避免总结输出退化为「未知原因」
+                        self.note_reason("\" 操作符操作数畸形（应为 aw ac string）".into());
+                        return false;
+                    }
                 };
                 self.tw = tw;
                 self.tc = tc;
@@ -2111,7 +2272,11 @@ impl<'a> Rewriter<'a> {
                 return true;
             }
         };
-        let form_res = sub_dict(self.doc, d, b"Resources");
+        // Form 墨迹量测与下探所用 Resources：Form 自身 /Resources 优先，缺失时
+        // 回退调用方 Resources（PDF 规范的 Form 资源继承规则，Walk::walk_form
+        // 同口径）。不回退时 Form 内嵌套 Do 既量测不到（欠量测可致误判「全左」）
+        // 也移不了位（下探后原样发射、右栏墨迹留在带内）
+        let form_res = sub_dict(self.doc, d, b"Resources").or(self.res);
         // 以 Form 自身墨迹范围分类；文本状态与第一遍一致传入，保证度量口径相同
         let mut w = Walk::new(self.doc);
         w.ctm = combined;
@@ -2150,7 +2315,10 @@ impl<'a> Rewriter<'a> {
     /// - 循环引用（Form 经内容流引用自身）或下探嵌套超过 `MAX_FORM_DESCENT`
     /// - 同一 Form 在本页被多次下探（就地重写无法为多个 Do 提供不同平移）
     /// - 下探链上任一 Form 全文档引用计数不为 1（就地重写会波及引用同一
-    ///   Form 的其他页面）
+    ///   Form 的其他位置）
+    /// - 下探链上任一 Form 可达页面数不为 1（被多页共享或经 /Pages 继承的
+    ///   Resources 字典引用时引用计数仍可为 1，但就地重写会污染其他页面——
+    ///   引用计数挡不住这种跨页共享，须按页可达性单独守卫）
     fn descend_form(
         &mut self,
         fid: ObjectId,
@@ -2175,7 +2343,7 @@ impl<'a> Rewriter<'a> {
         ctx.path.push(fid);
         // 子重写器：从 Form 局部坐标出发（Form Matrix × 当前 CTM），文本状态
         // 继承，保证度量口径与第一遍及本层一致
-        let mut child = Rewriter::new(self.doc, form_res, self.band_left, self.cut);
+        let mut child = Rewriter::new(self.doc, form_res, self.band_left, self.cut, self.guard);
         child.ctm = combined;
         child.tfs = self.tfs;
         child.tw = self.tw;
@@ -2188,16 +2356,27 @@ impl<'a> Rewriter<'a> {
         match child_out {
             Some(content) => {
                 if child.modified {
-                    // 本 Form 流需要就地重写：下探链（含本 Form）必须全文档
-                    // 引用计数均为 1，否则重写会波及其他页面
+                    // 本 Form 流需要就地重写：下探链（含本 Form）每个对象都须
+                    // 「全文档引用计数 == 1」且「可达页面数 == 1」，否则重写
+                    // 会波及其他页面/其他位置。守卫数据在此惰性构建（OnceLock
+                    // 跨页共享，无下探的文档不付构建成本），查询 O(1)
+                    let gd = self.guard.get_or_init(|| DescendGuard::build(self.doc));
                     let mut chain = ctx.path.clone();
                     chain.push(fid);
                     for &p in &chain {
-                        let n = count_references(self.doc, p);
+                        let n = gd.ref_count(p);
                         if n != 1 {
                             self.note_reason(format!(
                                 "XObject 被全文档引用 {} 次（共享 Form），无法就地重写",
                                 n
+                            ));
+                            return false;
+                        }
+                        let pages = gd.page_count(p);
+                        if pages != 1 {
+                            self.note_reason(format!(
+                                "XObject 被 {} 个页面的 Resources 可达（共享或继承），无法就地重写",
+                                pages
                             ));
                             return false;
                         }

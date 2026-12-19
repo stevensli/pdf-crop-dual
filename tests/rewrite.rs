@@ -3,8 +3,10 @@
 
 mod common;
 
-use common::{assert_ops, eo, form_xobject, image_xobject, page_resources, type1_font};
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use common::{
+    assert_ops, attach_single_page, eo, form_xobject, image_xobject, page_resources, type1_font,
+};
+use lopdf::{Dictionary, Document, Object, ObjectId, dictionary};
 use pdf_crop_dual::{Walk, detect_gap, rewrite_page};
 
 /// 含 F1 字体：FirstChar=32，Widths 覆盖码字 32..=66
@@ -441,6 +443,7 @@ fn Form跨带下探就地平移内层() {
     let fo_id = form_xobject(&mut doc, b"q /FI Do Q", None, None, Some(&res_fo));
     let res_page = page_resources(&[], &[(b"FO", fo_id)]);
     let res_id = doc.add_object(Object::Dictionary(res_page));
+    attach_single_page(&mut doc, res_id);
     let res = res_of(&doc, res_id);
 
     let outcome = rewrite_page(&doc, b"/FO Do", Some(res), 500.0, 100.0).expect("可重写");
@@ -482,6 +485,7 @@ fn 共享Form下探守卫() {
     let fb = form_xobject(&mut doc, b"q /FI Do Q", None, None, Some(&res_fi));
     let res_page = page_resources(&[], &[(b"FA", fa), (b"FB", fb)]);
     let res_id = doc.add_object(Object::Dictionary(res_page));
+    attach_single_page(&mut doc, res_id);
     let res = res_of(&doc, res_id);
     let err = rewrite_page(&doc, b"/FA Do", Some(res), 500.0, 100.0).expect_err("应回退");
     assert!(err.contains("引用"), "回退原因应提及共享引用: {err}");
@@ -494,6 +498,7 @@ fn 下探失败冒泡内部原因() {
     let fi_id = form_xobject(&mut doc, b"450 0 100 10 re f", None, None, None);
     let res = page_resources(&[], &[(b"FI", fi_id)]);
     let res_id = doc.add_object(Object::Dictionary(res));
+    attach_single_page(&mut doc, res_id);
     let res = res_of(&doc, res_id);
     let err = rewrite_page(&doc, b"/FI Do", Some(res), 500.0, 100.0).expect_err("应回退");
     assert!(
@@ -520,9 +525,139 @@ fn Form循环引用下探守卫() {
     }
     let res = page_resources(&[], &[(b"FA", fa_id)]);
     let res_id = doc.add_object(Object::Dictionary(res));
+    attach_single_page(&mut doc, res_id);
     let res = res_of(&doc, res_id);
     let err = rewrite_page(&doc, b"/FA Do", Some(res), 500.0, 100.0).expect_err("应回退");
     assert!(err.contains("循环引用"), "回退原因应提及循环: {err}");
+}
+
+// ===================== 审查修复：守卫/资源回退/操作数 =====================
+
+#[test]
+fn 共享Resources跨页下探守卫() {
+    let mut doc = Document::new();
+    // F1 墨迹跨带 [72,82]∪[700,710]，仅被一个「两页共享」的 Resources 字典引用：
+    // 引用计数 = 1 通过旧守卫，但就地重写会同时污染另一页的渲染
+    // → 必须按跨页可达性回退
+    let f_id = form_xobject(
+        &mut doc,
+        b"72 0 10 10 re f 700 0 10 10 re f",
+        None,
+        None,
+        None,
+    );
+    let res = page_resources(&[], &[(b"F1", f_id)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    // 两页共享同一 Resources 对象（引用计数挡不住的共享形态）
+    let mut kids = Vec::new();
+    for _ in 0..2 {
+        let pid = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(1008),
+                Object::Integer(661),
+            ],
+            "Resources" => Object::Reference(res_id),
+        }));
+        kids.push(Object::Reference(pid));
+    }
+    let pages_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Pages",
+        "Kids" => kids,
+        "Count" => 2,
+    }));
+    let catalog_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    }));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/F1 Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("2 个页面"), "回退原因应提及跨页可达: {err}");
+}
+
+#[test]
+fn 下探子重写器继承调用方Resources() {
+    let mut doc = Document::new();
+    // F2：右栏路径 [660,670]
+    let f2_id = form_xobject(&mut doc, b"660 0 10 10 re f", None, None, None);
+    // F1：无自身 /Resources——直接左栏路径 [72,82] + 嵌套 Do /F2。按 PDF 规范，
+    // F1 内嵌套 Do 用调用方（页面）Resources 解析。不回退时：量测漏掉 F2 墨迹
+    // （F1 被误判「全左」、不下探），下探后子重写器也解析不到 /F2（右栏墨迹
+    // 留在移除带内）——两种形态都静默产出坏页
+    let f1_id = form_xobject(&mut doc, b"72 0 10 10 re f q /F2 Do Q", None, None, None);
+    let res = page_resources(&[], &[(b"F1", f1_id), (b"F2", f2_id)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    attach_single_page(&mut doc, res_id);
+    let res = res_of(&doc, res_id);
+
+    // band [500,600)：F1 联合墨迹 [72,82]∪[660,670] 跨带 → 下探；F1 流内
+    // /F2 经调用方 Resources 解析、量测全右 → 包 cm 左移（F2 本体不重写）
+    let outcome = rewrite_page(&doc, b"/F1 Do", Some(res), 500.0, 100.0).expect("可重写");
+    assert_ops(
+        &outcome.content,
+        &[("Do", vec![], vec![], vec![b"F1".to_vec()])],
+        "页面级 Do 原样通过",
+    );
+    assert_eq!(
+        outcome.form_updates.len(),
+        1,
+        "应仅登记 F1 就地重写（嵌套 F2 为包裹移位）"
+    );
+    let (updated_id, bytes) = &outcome.form_updates[0];
+    assert_eq!(*updated_id, f1_id);
+    let s = String::from_utf8_lossy(bytes);
+    assert!(s.contains("72 0 10 10 re"), "左栏路径应原样保留: {s}");
+    assert!(
+        s.contains("1 0 0 1 -100 0 cm"),
+        "嵌套 /F2 Do 应包 cm 左移 cut: {s}"
+    );
+    assert!(
+        s.contains("/F2 Do") || s.contains("Do"),
+        "嵌套 Do 应保留: {s}"
+    );
+}
+
+#[test]
+fn BMC带字典操作数回退() {
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // BMC 带字典操作数：词法器整体吞弃字典、无法重发——裸 BMC 输出为非法 PDF
+    // （gs 报缺操作数、Acrobat 可能拒渲），须与 BDC/DP/sh 同回退而非放行
+    let err = rewrite_page(
+        &doc,
+        b"100 0 10 10 re f BMC << /MCID 0 >> EMC",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect_err("应回退");
+    assert!(
+        err.contains("未知操作") && err.contains("BMC"),
+        "回退原因应指明 BMC: {err}"
+    );
+    // 文本块内的 BMC 同样回退（块内放行清单亦不含 BMC）
+    let err = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf (AB) Tj BMC << /MCID 0 >> EMC ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect_err("应回退");
+    assert!(err.contains("BMC"), "回退原因应指明 BMC: {err}");
+}
+
+#[test]
+fn 双引号畸形操作数记录具体原因() {
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // `"` 缺字符串操作数（仅 aw ac）：回退原因应具体，不得退化为「未知原因」
+    let err = rewrite_page(&doc, b"BT 10 20 \" ET", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("畸形"), "回退原因应指明畸形操作数: {err}");
 }
 
 #[test]

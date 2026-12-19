@@ -2,11 +2,12 @@ use anyhow::{Context, Result};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use rayon::prelude::*;
 use std::env;
+use std::sync::OnceLock;
 
 use pdf_crop_dual::{
-    PageOutcome, PageOutcomeKind, Walk, build_crop_content, build_form_stream, build_summary,
-    compute_cut, detect_gap, get_mediabox, get_resources, page_resources_dict,
-    register_form_xobject, rewrite_page, update_page_boxes,
+    DescendGuard, PageOutcome, PageOutcomeKind, Walk, build_crop_content, build_form_stream,
+    build_summary, compute_cut, detect_gap, get_mediabox, get_resources, page_resources_dict,
+    register_form_xobject, rewrite_page_with_guard, update_page_boxes,
 };
 
 fn main() {
@@ -41,7 +42,7 @@ fn run() -> Result<()> {
     for s in &scans {
         emit_logs(&s.logs);
     }
-    let plans: Vec<PagePlan> = scans.into_iter().filter_map(|s| s.plan).collect();
+    let plans: Vec<PagePlan> = scans.iter().filter_map(|s| s.plan).collect();
 
     // 实际移除宽度不超过所有页的最小空白宽度，保证每页输出宽度一致
     let gaps: Vec<Option<(f32, f32)>> = plans.iter().map(|p| p.gap).collect();
@@ -56,18 +57,31 @@ fn run() -> Result<()> {
 
     // ---------- 第二遍阶段一：逐页规划（rayon 并行，只读） ----------
     // 计算移除带、尝试格式保留式重写、编码内容流、构建回退用 Form——全部只读，
-    // 产物（PageWork）收集后交串行阶段写回
-    let plan_results: Vec<PlanResult> = plans
+    // 产物（PageWork）收集后交串行阶段写回。下探守卫数据（全文档引用计数 +
+    // 逐页 Resources 可达性）在首次下探时经 OnceLock 构建一次、跨页共享：
+    // 无下探的文档不付构建成本，系统性下探的文档也只付一次全档扫描
+    let guard = OnceLock::new();
+    let plan_results: Vec<Option<PlanResult>> = scans
         .par_iter()
-        .map(|plan| plan_page(&doc, plan, cut))
+        .map(|s| s.plan.map(|p| plan_page(&doc, &p, cut, &guard)))
         .collect();
 
     // ---------- 第二遍阶段二：按页序串行写回文档 ----------
     // 写回必须串行且按页序：form_updates 就地改写 Form 流、add_object 按页序分配
     // 对象 ID、update_page_boxes 更新页框，均需 &mut Document；按页序串行保证
-    // 输出与串行运行逐字节一致。致命错误（如获取页面对象失败）也在此按页序上抛
-    let mut outcomes: Vec<PageOutcome> = Vec::with_capacity(plan_results.len());
-    for pr in plan_results {
+    // 输出与串行运行逐字节一致。致命错误（如获取页面对象失败）也在此按页序上抛。
+    // 扫描阶段被剔除的页（plan=None）在此合成 Skipped 条目，保证总结的「总页数」
+    // 等于「重写+回退+跳过」之和、被剔除页在总结中可查
+    let mut outcomes: Vec<PageOutcome> = Vec::with_capacity(scans.len());
+    for (scan, pr) in scans.into_iter().zip(plan_results) {
+        let Some(pr) = pr else {
+            outcomes.push(PageOutcome {
+                page_num: scan.page_num,
+                kind: PageOutcomeKind::Skipped,
+                detail: scan.skip_reason,
+            });
+            continue;
+        };
         emit_logs(&pr.logs);
         let work = pr.work?;
         outcomes.push(apply_page(&mut doc, &pr.plan, work, cut));
@@ -148,9 +162,12 @@ fn removal_band(plan: &PagePlan, cut: f32) -> (f32, f32) {
     )
 }
 
-/// 单页扫描结果（第一遍）：plan 为 None 表示该页跳过（原因已在 logs 中）
+/// 单页扫描结果（第一遍）：plan 为 None 表示该页被剔除（skip_reason 为原因，
+/// 供总结合成 Skipped 条目；日志行同步打出）
 struct ScanResult {
+    page_num: u32,
     plan: Option<PagePlan>,
+    skip_reason: Option<String>,
     logs: Vec<LogLine>,
 }
 
@@ -161,31 +178,40 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
     let page_obj = match doc.get_object(page_id) {
         Ok(o) => o,
         Err(e) => {
-            logs.push(LogLine::Err(format!(
-                "跳过第 {} 页：获取页面对象失败: {}",
-                page_num, e
-            )));
-            return ScanResult { plan: None, logs };
+            let reason = format!("获取页面对象失败: {}", e);
+            logs.push(LogLine::Err(format!("跳过第 {} 页：{}", page_num, reason)));
+            return ScanResult {
+                page_num,
+                plan: None,
+                skip_reason: Some(reason),
+                logs,
+            };
         }
     };
     let page_dict = match page_obj {
         Object::Dictionary(d) => d,
         _ => {
-            logs.push(LogLine::Err(format!(
-                "跳过第 {} 页：页面对象不是字典",
-                page_num
-            )));
-            return ScanResult { plan: None, logs };
+            let reason = "页面对象不是字典".to_string();
+            logs.push(LogLine::Err(format!("跳过第 {} 页：{}", page_num, reason)));
+            return ScanResult {
+                page_num,
+                plan: None,
+                skip_reason: Some(reason),
+                logs,
+            };
         }
     };
     let mediabox = match get_mediabox(doc, page_dict, page_id) {
         Ok(m) => m,
         Err(e) => {
-            logs.push(LogLine::Err(format!(
-                "跳过第 {} 页：无法获取 MediaBox: {}",
-                page_num, e
-            )));
-            return ScanResult { plan: None, logs };
+            let reason = format!("无法获取 MediaBox: {}", e);
+            logs.push(LogLine::Err(format!("跳过第 {} 页：{}", page_num, reason)));
+            return ScanResult {
+                page_num,
+                plan: None,
+                skip_reason: Some(reason),
+                logs,
+            };
         }
     };
     let (x1, y1, x2, y2) = (mediabox[0], mediabox[1], mediabox[2], mediabox[3]);
@@ -215,6 +241,7 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
     };
 
     ScanResult {
+        page_num,
         plan: Some(PagePlan {
             page_num,
             page_id,
@@ -224,6 +251,7 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
             y2,
             gap,
         }),
+        skip_reason: None,
         logs,
     }
 }
@@ -260,8 +288,14 @@ struct PlanResult {
 /// 第二遍阶段一：单页处理规划（只读，可跨页并行）。
 /// 计算移除带、检测到空白时尝试格式保留式重写（左侧原样、右侧物理左移 cut，
 /// 内容只存在一份且保留原有 Form 结构）；重写失败或未检测到空白时并行构建
-/// 回退用 Form 与裁剪内容流。致命错误（获取页面对象失败）存入 work 的 Err
-fn plan_page(doc: &Document, plan: &PagePlan, cut: f32) -> PlanResult {
+/// 回退用 Form 与裁剪内容流。致命错误（获取页面对象失败）存入 work 的 Err。
+/// `guard` 为跨页共享的下探守卫数据（首次下探时经 OnceLock 惰性构建）
+fn plan_page(
+    doc: &Document,
+    plan: &PagePlan,
+    cut: f32,
+    guard: &OnceLock<DescendGuard>,
+) -> PlanResult {
     let mut logs = Vec::new();
     let PagePlan {
         page_num,
@@ -335,7 +369,7 @@ fn plan_page(doc: &Document, plan: &PagePlan, cut: f32) -> PlanResult {
 
     if gap.is_some() {
         let res_dict = page_resources_dict(doc, &page_dict, page_id);
-        match rewrite_page(doc, &original_content, res_dict, band_left, cut) {
+        match rewrite_page_with_guard(doc, &original_content, res_dict, band_left, cut, guard) {
             Ok(outcome) => {
                 if !outcome.form_updates.is_empty() {
                     logs.push(LogLine::Out(format!(
@@ -452,13 +486,22 @@ fn apply_page(doc: &mut Document, plan: &PagePlan, work: PageWork, cut: f32) -> 
         } => {
             // 内层 Form 下探：把需就地重写的 Form 流写回文档（替换流内容、
             // 去掉压缩声明、更新 Length）。内容仍只存在一份，格式保留不破坏；
-            // 引用计数守卫已在重写器内校验（下探链均为独占 Form）
+            // 引用计数与跨页可达守卫已在重写器内校验（下探链均为独占 Form）。
+            // 写回失败（对象缺失或非流）实际不可达——规划阶段刚在同一文档上
+            // 验证过；一旦触发则页面内容与 Form 本体不一致（移除带残墨），
+            // 必须显式告警而非静默跳过
             for (fid, bytes) in &form_updates {
-                if let Ok(Object::Stream(st)) = doc.get_object_mut(*fid) {
-                    st.content = bytes.clone();
-                    st.dict.remove(b"Filter");
-                    st.dict.remove(b"DecodeParms");
-                    st.dict.set(b"Length", Object::Integer(bytes.len() as i64));
+                match doc.get_object_mut(*fid) {
+                    Ok(Object::Stream(st)) => {
+                        st.content = bytes.clone();
+                        st.dict.remove(b"Filter");
+                        st.dict.remove(b"DecodeParms");
+                        st.dict.set(b"Length", Object::Integer(bytes.len() as i64));
+                    }
+                    _ => eprintln!(
+                        "  警告：第 {} 页 Form {:?} 写回失败（对象缺失或非流），就地重写未生效——输出在移除带内可能有残墨",
+                        page_num, fid
+                    ),
                 }
             }
             let new_content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
