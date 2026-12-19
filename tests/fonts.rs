@@ -6,22 +6,27 @@ mod common;
 use common::{cid_font, page_resources, type0_font, type1_font};
 use lopdf::{Document, Object, dictionary};
 use pdf_crop_dual::{
-    FontInfo, Val, build_font_info, glyph_width, parse_w_entry, resolve_font_id, str_advance,
+    FontInfo, Val, build_font_info, glyph_width, parse_w_array, resolve_font_id, str_advance,
     tj_advance,
 };
 use std::collections::HashMap;
 
-fn w_pair(first: f32, w: f32) -> Object {
-    Object::Array(vec![first.into(), w.into()])
+/// 扁平 /W 片段：`c [w1 w2 ...]` 形式（数字 + 宽度数组，ahdual.pdf 等生成器的规范形式）
+fn w_arr_flat(first: f32, ws: &[f32]) -> Vec<Object> {
+    let mut v = vec![Object::Real(first as f64)];
+    v.push(Object::Array(
+        ws.iter().map(|w| Object::Real(*w as f64)).collect(),
+    ));
+    v
 }
 
-fn w_range(first: f32, last: f32, w: f32) -> Object {
-    Object::Array(vec![first.into(), last.into(), w.into()])
-}
-
-fn w_pair_array(first: f32, ws: &[f32]) -> Object {
-    let inner = Object::Array(ws.iter().map(|w| Object::Real(*w as f64)).collect());
-    Object::Array(vec![Object::Real(first as f64), inner])
+/// 扁平 /W 片段：`c1 c2 w` 区间形式（3 个连续数字）
+fn w_range_flat(first: f32, last: f32, w: f32) -> Vec<Object> {
+    vec![
+        Object::Real(first as f64),
+        Object::Real(last as f64),
+        Object::Real(w as f64),
+    ]
 }
 
 #[test]
@@ -101,36 +106,54 @@ fn tj_advance含缩进项() {
 }
 
 #[test]
-fn parse_w_entry三种形式() {
+fn parse_w_array扁平两形式混排() {
+    // ahdual.pdf DTVEUG 的真实形态：1 [300] 3 [711] 13 [631 696] ...（数字与数组顶层交替）
     let mut m = HashMap::new();
-    parse_w_entry(&[5.0.into(), 600.0.into()], &mut m);
-    assert_eq!(m.get(&5u16), Some(&600.0));
-
-    let mut m = HashMap::new();
-    parse_w_entry(&[5.0.into(), 8.0.into(), 500.0.into()], &mut m);
-    assert_eq!(m.len(), 4);
+    let mut arr = w_arr_flat(1.0, &[300.0]);
+    arr.extend(w_arr_flat(13.0, &[631.0, 696.0]));
+    arr.extend(w_range_flat(5.0, 8.0, 500.0));
+    parse_w_array(&arr, &mut m);
+    assert_eq!(m.get(&1u16), Some(&300.0));
+    assert_eq!(m.get(&13u16), Some(&631.0));
+    assert_eq!(m.get(&14u16), Some(&696.0));
     for c in 5..=8 {
         assert_eq!(m.get(&c), Some(&500.0));
     }
-
-    // first > last：不插入
-    let mut m = HashMap::new();
-    parse_w_entry(&[9.0.into(), 5.0.into(), 500.0.into()], &mut m);
-    assert!(m.is_empty());
-
-    let mut m = HashMap::new();
-    let entry = w_pair_array(10.0, &[100.0, 200.0, 300.0]);
-    parse_w_entry(entry.as_array().unwrap(), &mut m);
-    assert_eq!(m.get(&10u16), Some(&100.0));
-    assert_eq!(m.get(&11u16), Some(&200.0));
-    assert_eq!(m.get(&12u16), Some(&300.0));
+    assert_eq!(m.len(), 3 + 4);
 }
 
 #[test]
-fn parse_w_entry_u16环绕() {
+fn parse_w_array区间逆序自动交换() {
+    // c1 > c2（9 5）：交换后按 5..=9 插入，而非静默丢弃
     let mut m = HashMap::new();
-    let entry = w_pair_array(65535.0, &[100.0, 200.0]);
-    parse_w_entry(entry.as_array().unwrap(), &mut m);
+    parse_w_array(&w_range_flat(9.0, 5.0, 500.0), &mut m);
+    assert_eq!(m.len(), 5);
+    for c in 5..=9 {
+        assert_eq!(m.get(&c), Some(&500.0));
+    }
+}
+
+#[test]
+fn parse_w_array畸形即停() {
+    // 首元素非数字 → 立即停止
+    let mut m = HashMap::new();
+    parse_w_array(&[Object::Name(b"x".to_vec()), Object::Real(1.0)], &mut m);
+    assert!(m.is_empty());
+    // 只有孤立 c1（后续元素缺失）→ 停止
+    let mut m = HashMap::new();
+    parse_w_array(&[Object::Real(7.0)], &mut m);
+    assert!(m.is_empty());
+    // c1 c2 缺 w → 停止
+    let mut m = HashMap::new();
+    parse_w_array(&[Object::Real(7.0), Object::Real(9.0)], &mut m);
+    assert!(m.is_empty());
+}
+
+#[test]
+fn parse_w_array_u16环绕() {
+    let mut m = HashMap::new();
+    let arr = w_arr_flat(65535.0, &[100.0, 200.0]);
+    parse_w_array(&arr, &mut m);
     assert_eq!(m.get(&65535u16), Some(&100.0));
     assert_eq!(m.get(&0u16), Some(&200.0));
 }
@@ -165,11 +188,9 @@ fn build_font_info缺Widths为Unknown() {
 #[test]
 fn build_font_info_type0_cid() {
     let mut doc = Document::new();
-    let w = vec![
-        w_range(5.0, 8.0, 500.0),
-        w_pair_array(10.0, &[100.0, 200.0]),
-        w_pair(9.0, 600.0),
-    ];
+    // 扁平 /W：5 8 500 10 [100 200]（区间形式 + 数组形式混排）
+    let mut w = w_range_flat(5.0, 8.0, 500.0);
+    w.extend(w_arr_flat(10.0, &[100.0, 200.0]));
     let cid = cid_font(&mut doc, 700.0, w);
     let id = type0_font(&mut doc, cid);
     let d = doc.get_object(id).unwrap().as_dict().unwrap().clone();
@@ -181,8 +202,7 @@ fn build_font_info_type0_cid() {
             }
             assert_eq!(widths.get(&10u16), Some(&100.0));
             assert_eq!(widths.get(&11u16), Some(&200.0));
-            assert_eq!(widths.get(&9u16), Some(&600.0));
-            assert_eq!(widths.len(), 7); // 4（5..=8）+ 2（10,11）+ 1（9）
+            assert_eq!(widths.len(), 6); // 4（5..=8）+ 2（10,11）
         }
         _ => panic!("期望 Cid"),
     }

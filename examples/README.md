@@ -46,6 +46,21 @@ XObject（再深一层只打印 BBox/Matrix）。
 **用途**：当某个 `Do` 的量测结果不符合预期（如左栏 Form 的墨迹延伸到右栏区域）时，
 直接看该 Form 的内容流里到底画了哪些文本/路径、坐标落在哪里。
 
+## dump_fonts — 看字体解析结果
+
+```bash
+cargo run --example dump_fonts -- <in.pdf> <page>
+```
+
+递归打印指定页 Resources 与各级 Form 自带 Resources 的 `/Font` 字典：条目是间接引用还是
+直接字典、`Subtype`/`BaseFont`，以及 `build_font_info` 的实际解析结果（`Simple`/`Cid`/
+`Unknown`）与样例码字宽度；Type0 字体另打印 CIDFont 的 `/DW` 与 `/W` 前若干元素的原始形态
+（数字/数组、值）。
+
+**用途**：文本 advance 异常（墨迹区间右缘/左缘离像素实测差很远）时的第一站——区间被 1em
+回退撑开多半是字体没解析出来：条目非间接引用、`Widths` 缺失、或 CID `/W` 形态异常
+（ahdual.pdf 的扁平 `W` 曾被旧解析器整只丢掉，见 CLAUDE.md「文本宽度计算」节）。
+
 ## page_only_do — 隔离渲染单个 XObject
 
 ```bash
@@ -68,7 +83,8 @@ gs -dNOPAUSE -dBATCH -dFirstPage=<page> -dLastPage=<page> \
 1. `inspect_xobj`：看第一遍区间/gap 与各 Form 的 BBox/Matrix，定位异常量测
 2. `inspect_page`：看页面级流的原始操作序列（跨带内容/不支持操作多半在这里或下一步找到）
 3. `dump_forms`：钻进可疑 Form 的内容流，确认异常内容的具体位置
-4. `page_only_do` + gs：隔离渲染，肉眼验证归属与位置
+4. `dump_fonts`：文本区间离像素实测远时，核对字体宽度解析（1em 回退 = 区间被撑开）
+5. `page_only_do` + gs：隔离渲染，肉眼验证归属与位置
 
 注意：`inspect_xobj` 使用 lib 的公开项（`Walk`/`detect_gap`/`page_resources_dict`/
 `get_mediabox`/`clip_intervals_to_bbox`）复现第一遍口径，修改这些 API 时需同步本目录。

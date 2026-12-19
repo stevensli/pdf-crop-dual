@@ -24,16 +24,16 @@ cargo run -- <输入.pdf> <输出.pdf> <中间空白宽度(pt)>
 测试全部位于 `tests/` 目录（src/ 内不含测试代码；测试所需的 lib 私有项已加 `pub`，main.rs 的 6 个纯函数已迁入 lib）：
 
 ```bash
-cargo test                  # 全量：单元测试 + 集成测试（174 项，约 7 秒）
+cargo test                  # 全量：单元测试 + 集成测试（176 项，约 7 秒）
 cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + homlp 第 12/169 页（约 20 秒）
 ```
 
-- 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径、纯空格显示不计墨迹）、`rewrite.rs`（重写器分类/移位/回退及回退原因、Form 跨带下探就地重写与守卫、跨页共享 Resources 下探守卫、下探子重写器继承调用方 Resources、BMC 回退、整数操作数形式）、`main_logic.rs`（收敛算法/总结文本/传统方案内容流/页面框/数值规范化）
+- 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance、CID `/W` 扁平数组状态机解析）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径、纯空格显示不计墨迹）、`rewrite.rs`（重写器分类/移位/回退及回退原因、Form 跨带下探就地重写与守卫、跨页共享 Resources 下探守卫、下探子重写器继承调用方 Resources、BMC 回退、整数操作数形式）、`main_logic.rs`（收敛算法/总结文本/传统方案内容流/页面框/数值规范化）
 - 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等、homlp 下探页 12/169 验证（回退清单不含两页 + 第 169 页打印下探信息 + 像素/文本层全等）、并行确定性（同输入两次运行输出逐字节一致）、扫描剔除页进入总结跳过清单（计数对账：总页数 = 重写 + 回退 + 跳过）；gs 或 homlp.pdf 缺失时对应项自动跳过
 - 手工验证（调试用）：`gs -dNOPAUSE -dBATCH -sDEVICE=pgmraw -r72 -sOutputFile=/tmp/x-%d.pgm <file.pdf>`（72dpi 使 1px=1pt；PGM P5 头含 # 注释行需逐 token 跳过）；文本层用 `-sDEVICE=txtwrite`，过滤 `[ \t\r\n\x00-\x1f]` 后数码点。系统只有 gs，没有 pdftoppm
 - 页面结构调试工具见 `examples/README.md`
 
-## 架构（src/main.rs 约 534 行 + src/lib.rs 约 2831 行）
+## 架构（src/main.rs 约 534 行 + src/lib.rs 约 2842 行）
 
 `main.rs` 的 `main()` 只做顶层错误处理（anyhow：出错时以 `{e:#}` 单行打印上下文链并退出码 1，不再裸 `expect`/panic）；实际编排在 `run() -> anyhow::Result<()>`，采用「**并行只读分析 + 按页序串行写回**」的四段结构（rayon，默认线程数 = CPU 核数，可用 `RAYON_NUM_THREADS` 调整）：
 
@@ -47,7 +47,7 @@ cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + ho
 **第一遍：空白检测（`scan_page`，并行）**
 - 每页取合并内容流（`doc.get_page_content`）与 Resources，`Walk` 遍历内容流收集墨迹 x 区间
 - `Walk` 跟踪：q/Q 图形状态栈、CTM（`cm` 与 Form Matrix）、文本状态（BT/ET、Tm/Td/TD/T*、TL/Tf/Tw/Tc/Tz）、路径坐标（m/l/c/v/y，绘制操作 S/f/… 时汇总为区间，W/n 丢弃）、`Do`（Form XObject 递归进入并应用 BBox 裁剪；Image XObject 按单位正方形）。操作分派在 `Walk::exec`，按类别分为 `exec_state`/`exec_path`/`exec_text`（文本再按定位/显示分派到 `exec_text_move`/`exec_text_show`）；Form 递归在 `walk_form`
-- 文本宽度计算：Type1 用 `FirstChar`+`Widths`；CID(Type0) 用 DescendantFonts 下 CIDFont 的 `W` 数组+`DW`（支持 `[first w]`、`[first last w]`、`[first [w1...]]` 三种形式）；无宽度信息时回退 1em（过估是安全方向）。advance 计算（`str_advance`/`tj_advance`）与字体解析（`resolve_font_id`）是 `Walk` 与重写器共用的自由函数（口径单点实现），两侧只保留同名薄封装
+- 文本宽度计算：Type1 用 `FirstChar`+`Widths`；CID(Type0) 用 DescendantFonts 下 CIDFont 的 `/W`+`DW`——`/W` 按 PDF 32000 §9.7.4 是**扁平数组**（数字与宽度数组在顶层交替），由 `parse_w_array` 状态机解析，支持 `c [w1 w2 ...]` 与 `c1 c2 w` 两种可混用形式（区间逆序自动交换）；无宽度信息时回退 1em（对内容是保守方向：过估只会欠裁/回退，不会切到真墨迹；但**左栏侧过估会把墨迹右缘推进空白带**，空白被误判偏窄、cut 收敛偏小——ahdual.pdf 教训：旧实现只挑 W 里的数组子元素解析，扁平形式下 CID 数字全丢、宽度全落 1em，左栏墨迹右缘被 Form BBox 截断在 540，真实 199pt 空白带误判为 68pt，全书 cut 从 ~133 收敛到 67）。advance 计算（`str_advance`/`tj_advance`）与字体解析（`resolve_font_id`）是 `Walk` 与重写器共用的自由函数（口径单点实现），两侧只保留同名薄封装
 - `detect_gap`：页面中线左侧区间的最大右缘 = 空白左界，右侧区间的最小左缘 = 空白右界；有内容横跨中线或空隙 < 10pt 判为无清晰空白；两侧各留 2pt 安全余量
 - 实际移除宽度 `cut = min(用户指定宽度, 所有页最小空白宽)`，保证所有输出页宽度一致
 

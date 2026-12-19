@@ -347,28 +347,43 @@ pub fn glyph_width(font: &FontInfo, code: u32) -> f32 {
     }
 }
 
-pub fn parse_w_entry(arr: &[Object], widths: &mut HashMap<u16, f32>) {
-    let nums: Vec<f32> = arr.iter().filter_map(onum).collect();
-    if arr.len() == 2 && nums.len() == 2 {
-        widths.insert(nums[0] as u16, nums[1]);
-    } else if arr.len() == 3 && nums.len() == 3 {
-        let (first, last) = (nums[0] as u16, nums[1] as u16);
-        if first <= last {
-            for c in first..=last {
-                widths.insert(c, nums[2]);
-            }
+/// 解析 CIDFont `/W` 扁平数组（PDF 32000-1 §9.7.4：数字与宽度数组在顶层交替），
+/// 支持两种可混用的形式：`c [w1 w2 ...]`（从 c 起的连续 CID 各配一个宽度）与
+/// `c1 c2 w`（CID 区间共用宽度，c1/c2 逆序时自动交换）。必须按状态机逐元素
+/// 消费——不能只挑出其中的数组子元素单独解析：在 `1 [300] 3 [711] ...` 这种
+/// 规范扁平形式下，前置 CID 数字会被丢掉、宽度数组又被误当 `[c w]` 对（ahdual.pdf
+/// 的 DTVEUG 字体教训：宽度一个都没解析出来，全部字形按 1em 回退，左栏墨迹右缘
+/// 被严重高估、经 Form BBox 截断后落在 540，真实空白带 ~199pt 被误判为 68pt）
+pub fn parse_w_array(arr: &[Object], widths: &mut HashMap<u16, f32>) {
+    let mut i = 0;
+    while i < arr.len() {
+        let Some(c1) = onum(&arr[i]) else { break };
+        if i + 1 >= arr.len() {
+            break;
         }
-    }
-    // [first [w1 w2 ...]] 形式
-    if let Some(inner) = arr.last().and_then(|o| o.as_array().ok()) {
-        if let Some(first) = arr.first().and_then(onum) {
-            for (i, w) in inner
+        if let Ok(wvals) = arr[i + 1].as_array() {
+            // 形式 c [w1 w2 ...]：从 c 起的连续 CID
+            for (k, w) in wvals
                 .iter()
                 .enumerate()
-                .filter_map(|(i, o)| onum(o).map(|w| (i, w)))
+                .filter_map(|(k, o)| onum(o).map(|w| (k, w)))
             {
-                widths.insert((first as u16).wrapping_add(i as u16), w);
+                widths.insert((c1 as u16).wrapping_add(k as u16), w);
             }
+            i += 2;
+        } else {
+            // 形式 c1 c2 w：CID 区间共用宽度
+            if i + 2 >= arr.len() {
+                break;
+            }
+            let (Some(c2), Some(w)) = (onum(&arr[i + 1]), onum(&arr[i + 2])) else {
+                break;
+            };
+            let (lo, hi) = (c1.min(c2) as u16, c1.max(c2) as u16);
+            for c in lo..=hi {
+                widths.insert(c, w);
+            }
+            i += 3;
         }
     }
 }
@@ -401,11 +416,7 @@ pub fn build_cid_font_info<'a>(doc: &'a Document, d: &'a Dictionary) -> FontInfo
             dw = v;
         }
         if let Ok(w) = cd.get(b"W").and_then(|o| o.as_array()) {
-            for sub in w {
-                if let Ok(arr2) = sub.as_array() {
-                    parse_w_entry(arr2, &mut widths);
-                }
-            }
+            parse_w_array(w, &mut widths);
         }
     }
     FontInfo::Cid { widths, dw }
