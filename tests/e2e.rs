@@ -508,3 +508,23 @@ fn e2e_homlp_下探页12与169() {
         );
     }
 }
+
+// ===================== 并行确定性 =====================
+
+/// 同输入两次运行输出必须逐字节一致：并行阶段（扫描/规划）只读共享文档，
+/// 写回按页序串行（add_object 顺序分配 ID），rayon 调度不影响结果
+#[test]
+fn e2e_确定性_同输入两次运行输出逐字节一致() {
+    let input = test_pdf();
+    let input_s = input.to_str().unwrap();
+    let out1 = tmp_file("det-a.pdf");
+    let out2 = tmp_file("det-b.pdf");
+    for out in [&out1, &out2] {
+        let (code, _, stderr) = run_tool(&[input_s, out.to_str().unwrap(), "100"]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+    let b1 = std::fs::read(&out1).expect("读取第一次输出失败");
+    let b2 = std::fs::read(&out2).expect("读取第二次输出失败");
+    assert_eq!(b1.len(), b2.len(), "两次输出长度应一致");
+    assert_eq!(b1, b2, "两次运行输出应逐字节一致");
+}

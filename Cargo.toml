@@ -9,3 +9,4 @@ repository = "https://github.com/stevensli/pdf-crop-dual"
 [dependencies]
 lopdf = "0.48"
 anyhow = "1"
+rayon = "1"

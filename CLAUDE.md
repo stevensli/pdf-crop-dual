@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-pdf-crop-dual 是 Rust 命令行工具：裁剪「双栏」PDF（左栏原文、右栏译文）中间的空白带，将右栏左移使两栏相接，输出宽度变窄的新 PDF。检测到空白的页面采用「格式保留式」重写：直接改写页面级内容流，左侧墨迹原样、右侧墨迹物理左移 cut，原有 Form XObject 结构不动、内容只存在一份（文本层不翻倍，PDF 编辑工具中段落不被拆块）；Form 联合墨迹跨带（同一 Form 内混有左右两团内容，如 BabelDOC 翻译件）时**下探 Form 内容流就地重写**（右侧内容在 Form 流内物理左移，仍保持内容单份）；不可重写时按页回退传统方案（整页封装新 Form + clip 绘制两次）。代码分两部分：`src/lib.rs`（PDF 内容分析：对象访问、矩阵几何、字体宽度、内容流词法器与 `Walk` 遍历、`detect_gap`、`rewrite_page` 重写器）与 `src/main.rs`（CLI 与两遍算法、页面重建），依赖 lopdf 0.48 与 anyhow（顶层错误处理）。代码注释和输出信息使用中文，修改时保持一致。
+pdf-crop-dual 是 Rust 命令行工具：裁剪「双栏」PDF（左栏原文、右栏译文）中间的空白带，将右栏左移使两栏相接，输出宽度变窄的新 PDF。检测到空白的页面采用「格式保留式」重写：直接改写页面级内容流，左侧墨迹原样、右侧墨迹物理左移 cut，原有 Form XObject 结构不动、内容只存在一份（文本层不翻倍，PDF 编辑工具中段落不被拆块）；Form 联合墨迹跨带（同一 Form 内混有左右两团内容，如 BabelDOC 翻译件）时**下探 Form 内容流就地重写**（右侧内容在 Form 流内物理左移，仍保持内容单份）；不可重写时按页回退传统方案（整页封装新 Form + clip 绘制两次）。代码分两部分：`src/lib.rs`（PDF 内容分析：对象访问、矩阵几何、字体宽度、内容流词法器与 `Walk` 遍历、`detect_gap`、`rewrite_page` 重写器）与 `src/main.rs`（CLI、两遍算法的并行编排与页面重建），依赖 lopdf 0.48、anyhow（顶层错误处理）与 rayon（逐页并行，见「架构」节）。代码注释和输出信息使用中文，修改时保持一致。
 
 ## 构建与运行
 
@@ -24,32 +24,39 @@ cargo run -- <输入.pdf> <输出.pdf> <中间空白宽度(pt)>
 测试全部位于 `tests/` 目录（src/ 内不含测试代码；测试所需的 lib 私有项已加 `pub`，main.rs 的 6 个纯函数已迁入 lib）：
 
 ```bash
-cargo test                  # 全量：单元测试 + 集成测试（168 项，约 7 秒）
+cargo test                  # 全量：单元测试 + 集成测试（169 项，约 7 秒）
 cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + homlp 第 12/169 页（约 20 秒）
 ```
 
 - 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径、纯空格显示不计墨迹）、`rewrite.rs`（重写器分类/移位/回退及回退原因、Form 跨带下探就地重写与守卫、整数操作数形式）、`main_logic.rs`（收敛算法/总结文本/传统方案内容流/页面框/数值规范化）
-- 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等、homlp 下探页 12/169 验证（回退清单不含两页 + 第 169 页打印下探信息 + 像素/文本层全等）；gs 或 homlp.pdf 缺失时对应项自动跳过
+- 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等、homlp 下探页 12/169 验证（回退清单不含两页 + 第 169 页打印下探信息 + 像素/文本层全等）、并行确定性（同输入两次运行输出逐字节一致）；gs 或 homlp.pdf 缺失时对应项自动跳过
 - 手工验证（调试用）：`gs -dNOPAUSE -dBATCH -sDEVICE=pgmraw -r72 -sOutputFile=/tmp/x-%d.pgm <file.pdf>`（72dpi 使 1px=1pt；PGM P5 头含 # 注释行需逐 token 跳过）；文本层用 `-sDEVICE=txtwrite`，过滤 `[ \t\r\n\x00-\x1f]` 后数码点。系统只有 gs，没有 pdftoppm
 - 页面结构调试工具见 `examples/README.md`
 
-## 架构（src/main.rs 约 308 行 + src/lib.rs 约 2652 行）
+## 架构（src/main.rs 约 491 行 + src/lib.rs 约 2652 行）
 
-`main.rs` 的 `main()` 只做顶层错误处理（anyhow：出错时以 `{e:#}` 单行打印上下文链并退出码 1，不再裸 `expect`/panic）；实际编排在 `run() -> anyhow::Result<()>`：`parse_args`（数量错误打印用法退出，宽度非数字返回带上下文的错误）→ 逐页 `scan_page`（第一遍，返回 `Option<PagePlan>`，单页失败优雅跳过）→ `compute_cut` → 逐页 `rebuild_page`（第二遍，返回 `Result<PageOutcome>`：页面过窄/Resources 缺失等返回 `Ok(Skipped)`，编码等致命错误经 `?` 上抛）→ 压缩保存（`save` 失败带上下文上抛）→ 打印 `build_summary` 总结。内容分析机制（`Walk`、词法器、字体宽度、`detect_gap`、重写器、对象访问助手）与 6 个纯函数（`compute_cut`/`build_summary`/`build_form_stream`/`build_crop_content`/`register_form_xobject`/`update_page_boxes`，为测试迁入 lib）在 `lib.rs`，main 导入 `Walk`/`detect_gap`/`get_mediabox`/`get_resources`/`page_resources_dict`/`rewrite_page`/`build_summary` 及上述 6 个纯函数与 `PageOutcome`/`PageOutcomeKind`/`RewriteOutcome`，其余编排逻辑留在 main。
+`main.rs` 的 `main()` 只做顶层错误处理（anyhow：出错时以 `{e:#}` 单行打印上下文链并退出码 1，不再裸 `expect`/panic）；实际编排在 `run() -> anyhow::Result<()>`，采用「**并行只读分析 + 按页序串行写回**」的四段结构（rayon，默认线程数 = CPU 核数，可用 `RAYON_NUM_THREADS` 调整）：
 
-**第一遍：空白检测（`scan_page`）**
+1. **第一遍扫描（并行）**：`scan_page` 逐页只读分析（`Walk` + `detect_gap`），产物 `ScanResult { plan, logs }`；单页失败优雅跳过（plan=None）。日志行不直接打印，收集后经 `emit_logs` **按页序**输出
+2. **`compute_cut`（串行，极轻）**：全局收敛点，必须在两遍之间
+3. **第二遍阶段一 `plan_page`（并行）**：逐页计算移除带（`removal_band`）、`gap` 为 `Some` 时尝试 `rewrite_page` 并重写器产物**就地编码**为新内容流字节；重写失败或未检测到空白时经 `build_fallback_work` 并行构建回退用 Form 流与裁剪内容流。产物 `PageWork`（`Skipped`/`Rewritten { encoded, form_updates }`/`Fallback { reason, page_dict, form_stream, encoded_crop }`）；致命错误（获取页面对象失败）存入 `PlanResult.work` 的 `Err`，不在线程内上抛
+4. **第二遍阶段二 `apply_page`（串行写回）**：按页序逐页 `emit_logs` 后写回文档——`form_updates` 就地改写 Form 流（替换 `st.content`、删 Filter/DecodeParms、设 Length，后续 `doc.compress()` 会重新压缩）、`add_object` 登记新内容流、`register_form_xobject` + `update_page_boxes` 更新页框；`pr.work?` 在此按页序传播致命错误（与串行运行的中断语义一致）。返回 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因）
+
+之后 `doc.compress()` + `save`（失败带上下文上抛）→ 打印 `build_summary` 总结。并行的正确性前提：lopdf `Document` 是纯数据容器（自动 `Sync`），并行阶段只经 `&Document` 读取（`get_object`/`get_page_content`/`rewrite_page` 等均为 `&self` 口径）；一切 `&mut Document` 变更集中在串行阶段且按页序，`add_object` 顺序分配 ID 保证**输出与串行实现逐字节一致**（homlp.pdf 875 页已验证 cmp 全等；单线程/3 线程/8 线程输出亦一致）。homlp.pdf 实测：并行两阶段较串行快约 7×（扫描 684→104ms、规划 784→113ms），整体 wall time 1.6s→0.65s。内容分析机制（`Walk`、词法器、字体宽度、`detect_gap`、重写器、对象访问助手）与 6 个纯函数（`compute_cut`/`build_summary`/`build_form_stream`/`build_crop_content`/`register_form_xobject`/`update_page_boxes`，为测试迁入 lib）在 `lib.rs`，main 导入 `Walk`/`detect_gap`/`get_mediabox`/`get_resources`/`page_resources_dict`/`rewrite_page`/`build_summary` 及上述 6 个纯函数与 `PageOutcome`/`PageOutcomeKind`，其余编排逻辑（含并行分段）留在 main。
+
+**第一遍：空白检测（`scan_page`，并行）**
 - 每页取合并内容流（`doc.get_page_content`）与 Resources，`Walk` 遍历内容流收集墨迹 x 区间
 - `Walk` 跟踪：q/Q 图形状态栈、CTM（`cm` 与 Form Matrix）、文本状态（BT/ET、Tm/Td/TD/T*、TL/Tf/Tw/Tc/Tz）、路径坐标（m/l/c/v/y，绘制操作 S/f/… 时汇总为区间，W/n 丢弃）、`Do`（Form XObject 递归进入并应用 BBox 裁剪；Image XObject 按单位正方形）。操作分派在 `Walk::exec`，按类别分为 `exec_state`/`exec_path`/`exec_text`（文本再按定位/显示分派到 `exec_text_move`/`exec_text_show`）；Form 递归在 `walk_form`
 - 文本宽度计算：Type1 用 `FirstChar`+`Widths`；CID(Type0) 用 DescendantFonts 下 CIDFont 的 `W` 数组+`DW`（支持 `[first w]`、`[first last w]`、`[first [w1...]]` 三种形式）；无宽度信息时回退 1em（过估是安全方向）。advance 计算（`str_advance`/`tj_advance`）与字体解析（`resolve_font_id`）是 `Walk` 与重写器共用的自由函数（口径单点实现），两侧只保留同名薄封装
 - `detect_gap`：页面中线左侧区间的最大右缘 = 空白左界，右侧区间的最小左缘 = 空白右界；有内容横跨中线或空隙 < 10pt 判为无清晰空白；两侧各留 2pt 安全余量
 - 实际移除宽度 `cut = min(用户指定宽度, 所有页最小空白宽)`，保证所有输出页宽度一致
 
-**第二遍：内容重建（`rebuild_page`，双路径）**
+**第二遍：内容重建（阶段一 `plan_page` 并行规划 + 阶段二 `apply_page` 串行写回，双路径）**
 
 *路径 A（优先，`gap` 为 `Some` 时先尝试）：`rewrite_page` 格式保留式重写，返回 `Result<RewriteOutcome, String>`（`RewriteOutcome { content, form_updates }`）*
 - 逐操作按**设备空间 x 范围**分类：右缘 < band_left → 原样；左缘 > band_left + cut → 整体左移 cut；跨越移除带 → 整页回退路径 B（Form 跨带先尝试下探，见下）
 - **Do（Form）**：临时 `Walk` 子遍测其真实墨迹范围（`w.ctm = form矩阵·ctm`，文本状态继承，口径与空白检测一致；空墨迹原样通过），全右则包 `q cm(1,0,0,1,wx,wy) Do Q`，**Form 内部流不动**（格式保留的关键）；Image 按单位正方形四角·(Matrix·ctm)
-- **Form 跨带下探（`descend_form`）**：Form 联合墨迹跨带（同一 Form 内混有左右两团，如 BabelDOC 把右栏副本混入左栏 Form）时，创建子 `Rewriter`（ctm = Form矩阵·当前CTM、文本状态继承、共享 `DescentCtx`）递归处理 Form 内容流：右侧内容在 Form 局部坐标中物理左移。子重写器 `modified` 标志为 true（确实发生移位）才登记就地重写——纯包装 Form（如 `q /FI Do Q`）不重写、其 Do 调用点两侧都原样发射；`form_updates: Vec<(ObjectId, Vec<u8>)>` 由 main.rs 的 `rebuild_page` 写回（替换 `st.content`、删 Filter/DecodeParms、设 Length，后续 `doc.compress()` 会重新压缩）。守卫（不满足则保守回退、原因记录首个触发点）：循环引用（`ctx.path` 含目标 Form）、下探嵌套超 `MAX_FORM_DESCENT`(8，与 Walk 的 Form 深度上限一致)、同一 Form 在本页被多次下探（就地重写无法为多个 Do 提供不同平移）、**下探链上任一 Form 全文档引用计数 ≠ 1**（`count_references` 深度遍历 doc.objects 数引用，就地重写会波及共享同一 Form 的其他页面）；子重写器失败时冒泡其内部首个原因（比笼统「跨带」更具体）
+- **Form 跨带下探（`descend_form`）**：Form 联合墨迹跨带（同一 Form 内混有左右两团，如 BabelDOC 把右栏副本混入左栏 Form）时，创建子 `Rewriter`（ctm = Form矩阵·当前CTM、文本状态继承、共享 `DescentCtx`）递归处理 Form 内容流：右侧内容在 Form 局部坐标中物理左移。子重写器 `modified` 标志为 true（确实发生移位）才登记就地重写——纯包装 Form（如 `q /FI Do Q`）不重写、其 Do 调用点两侧都原样发射；`form_updates: Vec<(ObjectId, Vec<u8>)>` 由 main.rs 的 `apply_page`（串行写回阶段）写回（替换 `st.content`、删 Filter/DecodeParms、设 Length，后续 `doc.compress()` 会重新压缩）。守卫（不满足则保守回退、原因记录首个触发点）：循环引用（`ctx.path` 含目标 Form）、下探嵌套超 `MAX_FORM_DESCENT`(8，与 Walk 的 Form 深度上限一致)、同一 Form 在本页被多次下探（就地重写无法为多个 Do 提供不同平移）、**下探链上任一 Form 全文档引用计数 ≠ 1**（`count_references` 深度遍历 doc.objects 数引用，就地重写会波及共享同一 Form 的其他页面）；子重写器失败时冒泡其内部首个原因（比笼统「跨带」更具体）
 - **纯空格显示不计墨迹（`space_only`/`str_is_spaces`）**：BabelDOC 残影——右栏原点处有 `(     )Tj` 纯空格串，若计入区间会把左栏 Form 墨迹右缘拉进移除带（homlp 第 12 页根因）。Walk 与重写器同口径：Tj/TJ 操作数全为空格时不推区间、不校验范围，但**文本矩阵照常前移**保持流动链；TJ 混合数组（含可见字形）正常计入
 - **文本块（BT..ET）**：缓冲整块，逐显示操作（Tj/TJ/'/"）校验范围不跨带；`Tm` 的 e/f 加 CTM 逆修正（文本原点 (e,f) 不受 Tm 线性部分影响）；`Td/TD` 的 δ 加 `(s_t - s_p)` 文本空间修正（偏移经行矩阵线性部分缩放）；`T*`/`'`/`"` 无/少操作数，**分解改写**为 `Td(δx, -TL+δy)`（`"` 先补发 `Tw`/`Tc`）；无 Tm/Td 的右侧块由 `ensure_block_position` 合成 Tm 携带移位
 - **路径**：按子路径累积（`m`/`re` 起新子路径），终结操作（S/f/…/W/n）时逐子路径分类，右侧子路径的构造坐标加操作空间平移 `(-cut·ctm.d/det, cut·ctm.b/det)`；`h` 不增点
@@ -65,9 +72,9 @@ cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + ho
 - `build_crop_content` 构建新内容流：左半 `clip [x1, band_left]` + Do；右半 `clip [band_left, x2-cut]` + `cm(-cut)` + Do
 - 输出内容存在两份（clip 隐藏一半），文本层 2×——仅作回退，检测到空白的页面应尽量走路径 A
 
-两条路径共用 `update_page_boxes`：更新页面 `Contents`/`MediaBox`/`CropBox`（新宽 `x2-cut`），删除 `TrimBox`/`BleedBox`/`ArtBox`，最后 `doc.compress()` + `save`。移除带位置：检测到空白时居中于检测到的空白带；未检测到时退回页面对称（以页面中心为心）。
+两条路径共用 `update_page_boxes`（均在串行写回阶段调用）：更新页面 `Contents`/`MediaBox`/`CropBox`（新宽 `x2-cut`），删除 `TrimBox`/`BleedBox`/`ArtBox`，最后 `doc.compress()` + `save`。移除带位置（`removal_band`，规划与回退构建共用同一口径）：检测到空白时居中于检测到的空白带；未检测到时退回页面对称（以页面中心为心）。
 
-**处理总结**：`rebuild_page` 每页返回 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因），main 收集后在「完成」消息后打印 `build_summary` 文本：总页数/各类计数、实际裁剪宽度（指定值超过实际最窄空白时注明收敛）、回退页与跳过页逐页列出原因（未检测到空白的回退页原因为「未检测到中间空白，按页面对称处理」）。下探重写的页在逐页日志中额外打印「第 N 页：内层 Form 下探重写（M 个 Form 流就地平移）」，便于核对 `form_updates` 写回。
+**处理总结**：`apply_page` 每页产出 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因），main 收集后在「完成」消息后打印 `build_summary` 文本：总页数/各类计数、实际裁剪宽度（指定值超过实际最窄空白时注明收敛）、回退页与跳过页逐页列出原因（未检测到空白的回退页原因为「未检测到中间空白，按页面对称处理」）。下探重写的页在逐页日志中额外打印「第 N 页：内层 Form 下探重写（M 个 Form 流就地平移）」，便于核对 `form_updates` 写回。
 
 ## 关键不变量（历史 bug 根因，改动时务必保持）
 
@@ -82,6 +89,7 @@ cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + ho
 - **纯空格 show 串不计墨迹**：`Walk` 与重写器对 Tj/TJ 全空格操作数跳过区间/校验但照常推进文本矩阵；漏掉此口径时 BabelDOC 残影空格串（右栏原点处）会把左栏 Form 判为跨带（homlp 第 12 页）
 - **数值操作数整数值必须写整数形式**：`J`/`j` 的操作数按 PDF 规范为整数，写成 `1.0` 会让 gs 报「found real number when expecting int」并在整份输出标记 errors repaired（homlp 输出曾全局出现此警告，规范化后清零）；改写 `val_to_obj`/`add_to_real`/`shift_path_op` 时务必保持 `num_to_obj`/`f64_to_obj` 规范化与 Real/Integer 双读取
 - **Form 就地重写的前提是引用计数为 1**：下探链上每个 Form 都须 `count_references == 1`，否则重写会波及引用同一 Form 的其他页面；守卫不满足时保守回退而非冒险改写
+- **并行只读、写回串行按页序**：rayon 并行阶段（`scan_page`/`plan_page`）只经 `&Document` 读取，一切 `&mut Document` 变更（`form_updates` 写回、`add_object`、`register_form_xobject`、`update_page_boxes`）集中在 `apply_page` 按页序串行执行——`add_object` 顺序分配 ID，串行写回保证输出与串行实现逐字节一致、与 rayon 线程数无关；每页日志行也必须收集后按页序输出（`LogLine`/`emit_logs`），不得在并行 worker 内直接打印（否则交错乱序）。给并行阶段添加任何文档变更或页内打印都会破坏确定性（e2e `e2e_确定性_同输入两次运行输出逐字节一致` 钉住此保证）；跨页共享 Form 的冲突由「引用计数 == 1」守卫天然排除（计数为 1 的 Form 只可能被一页下探）
 
 ## lopdf 0.48 API 陷阱
 
