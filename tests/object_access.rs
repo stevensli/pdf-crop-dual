@@ -1,15 +1,14 @@
 //! get_mediabox / get_resources / page_resources_dict 单元测试
 #![allow(non_snake_case)]
 
-
 mod common;
 
 use common::page_tree;
-use lopdf::{dictionary, Document, Dictionary, Object};
+use lopdf::{Dictionary, Document, Object, dictionary};
 use pdf_crop_dual::{get_mediabox, get_resources, page_resources_dict};
 
 fn real_vec(xs: &[f32]) -> Object {
-    Object::Array(xs.iter().map(|x| Object::Real(*x)).collect())
+    Object::Array(xs.iter().map(|x| Object::Real(*x as f64)).collect())
 }
 
 fn int_vec(xs: &[i32]) -> Object {
@@ -40,7 +39,10 @@ fn mediabox页内Integer兼容() {
         Dictionary::new(),
     );
     let d = doc.get_object(page_id).unwrap().as_dict().unwrap();
-    assert_eq!(get_mediabox(&doc, d, page_id).unwrap(), vec![0.0, 0.0, 1008.0, 661.0]);
+    assert_eq!(
+        get_mediabox(&doc, d, page_id).unwrap(),
+        vec![0.0, 0.0, 1008.0, 661.0]
+    );
 }
 
 #[test]
@@ -61,7 +63,11 @@ fn mediabox从Parent继承() {
 #[test]
 fn mediabox缺失报错() {
     let mut doc = Document::new();
-    let (page_id, _) = page_tree(&mut doc, dictionary! { "Type" => "Page" }, Dictionary::new());
+    let (page_id, _) = page_tree(
+        &mut doc,
+        dictionary! { "Type" => "Page" },
+        Dictionary::new(),
+    );
     let d = doc.get_object(page_id).unwrap().as_dict().unwrap();
     assert!(get_mediabox(&doc, d, page_id).is_err());
 }
@@ -94,7 +100,13 @@ fn resources页内内联() {
         Dictionary::new(),
     );
     let d = doc.get_object(page_id).unwrap().as_dict().unwrap();
-    assert!(get_resources(&doc, d, page_id).unwrap().as_dict().unwrap().has(b"Font"));
+    assert!(
+        get_resources(&doc, d, page_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"Font")
+    );
 }
 
 #[test]
@@ -107,7 +119,13 @@ fn resources经引用() {
         Dictionary::new(),
     );
     let d = doc.get_object(page_id).unwrap().as_dict().unwrap();
-    assert!(get_resources(&doc, d, page_id).unwrap().as_dict().unwrap().has(b"Font"));
+    assert!(
+        get_resources(&doc, d, page_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"Font")
+    );
 }
 
 #[test]
@@ -119,7 +137,13 @@ fn resources从Parent继承() {
         dictionary! { "Resources" => dictionary! { "Font" => dictionary! {} } },
     );
     let d = doc.get_object(page_id).unwrap().as_dict().unwrap();
-    assert!(get_resources(&doc, d, page_id).unwrap().as_dict().unwrap().has(b"Font"));
+    assert!(
+        get_resources(&doc, d, page_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"Font")
+    );
 }
 
 #[test]
@@ -143,7 +167,11 @@ fn page_resources_dict三种情形() {
     let d2 = doc.get_object(p2).unwrap().as_dict().unwrap();
     assert!(page_resources_dict(&doc, d2, p2).unwrap().has(b"Font"));
     // 缺失
-    let (p3, _) = page_tree(&mut doc, dictionary! { "Type" => "Page" }, Dictionary::new());
+    let (p3, _) = page_tree(
+        &mut doc,
+        dictionary! { "Type" => "Page" },
+        Dictionary::new(),
+    );
     let d3 = doc.get_object(p3).unwrap().as_dict().unwrap();
     assert!(page_resources_dict(&doc, d3, p3).is_none());
 }

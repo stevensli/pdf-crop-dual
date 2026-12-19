@@ -1,6 +1,6 @@
 //! 调试用：把指定页的 Contents 替换为「只绘制某个 XObject」，保存为新 PDF
 //! 用法: page_only_do <in.pdf> <page> <xobj-name> <out.pdf>
-use lopdf::{dictionary, Document, Object, Stream};
+use lopdf::{Document, Object, Stream, dictionary};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

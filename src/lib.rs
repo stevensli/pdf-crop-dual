@@ -1,8 +1,15 @@
 //! PDF 内容分析库：对象访问、几何、字体宽度、内容流词法器与遍历、空白检测、内容重写。
 
 use lopdf::content::{Content, Operation};
-use lopdf::{dictionary, Document, Dictionary, Object, ObjectId, Stream, StringFormat};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
+
+/// 单个流解压后大小上限（防解压炸弹），沿用 lopdf 默认值；
+/// 超限的流解压失败，按既有的「跳过/原样通过」路径降级处理
+const MAX_STREAM_DECOMPRESS: usize = lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE;
+
+/// Form 下探重写的最大嵌套层数（与 Walk 的 Form 递归深度上限一致）
+const MAX_FORM_DESCENT: usize = 8;
 
 /// 获取条目：优先页面字典，否则从父 Pages 节点继承；父节点非字典时报 ObjectNotFound
 fn page_inherit<'a>(
@@ -66,9 +73,11 @@ pub fn page_resources_dict<'a>(
 }
 
 /// Object 转 f32（兼容 Integer 和 Real）
+/// lopdf 0.48 起 `Object::Real` 为 f64；本工具内部几何统一用 f32，
+/// 在对象访问边界收窄（f64→f32 对源自 f32 的值无损）
 fn onum(o: &Object) -> Option<f32> {
     match o {
-        Object::Real(f) => Some(*f),
+        Object::Real(f) => Some(*f as f32),
         Object::Integer(i) => Some(*i as f32),
         _ => None,
     }
@@ -107,6 +116,25 @@ fn find_xobject<'a>(
     Some((id, doc.get_object(id).ok()?))
 }
 
+/// 统计某对象在全文档中被引用的次数（深度扫描所有对象值，深度上限 16 防环）。
+/// 内层 Form 就地重写的安全守卫用：引用计数必须恰为 1（仅被一处 Resources
+/// 引用），重写才不会波及其他页面
+pub fn count_references(doc: &Document, target: ObjectId) -> usize {
+    fn walk(o: &Object, target: ObjectId, depth: usize) -> usize {
+        if depth > 16 {
+            return 0;
+        }
+        match o {
+            Object::Reference(r) => usize::from(*r == target),
+            Object::Dictionary(d) => d.iter().map(|(_, v)| walk(v, target, depth + 1)).sum(),
+            Object::Array(a) => a.iter().map(|v| walk(v, target, depth + 1)).sum(),
+            Object::Stream(s) => s.dict.iter().map(|(_, v)| walk(v, target, depth + 1)).sum(),
+            _ => 0,
+        }
+    }
+    doc.objects.values().map(|o| walk(o, target, 0)).sum()
+}
+
 // ===================== 内容范围扫描 =====================
 
 /// PDF 3x2 矩阵（行向量约定：p' = p·M）
@@ -131,14 +159,7 @@ impl Mat {
     };
 
     pub fn of(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Mat {
-        Mat {
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-        }
+        Mat { a, b, c, d, e, f }
     }
 
     /// 平移矩阵
@@ -176,12 +197,7 @@ pub fn x_extents(m: Mat, pts: &[(f32, f32)]) -> (f32, f32) {
 }
 
 /// 将 mark 之后产生的区间按 [bx0, bx1] 钳位；仅保留非空结果（a2 < b2）
-pub fn clip_intervals_to_bbox(
-    intervals: &mut Vec<(f32, f32)>,
-    mark: usize,
-    bx0: f32,
-    bx1: f32,
-) {
+pub fn clip_intervals_to_bbox(intervals: &mut Vec<(f32, f32)>, mark: usize, bx0: f32, bx1: f32) {
     let mut kept: Vec<(f32, f32)> = Vec::new();
     for (a, b) in intervals.drain(mark..) {
         let (a2, b2) = (a.max(bx0), b.min(bx1));
@@ -194,14 +210,8 @@ pub fn clip_intervals_to_bbox(
 
 #[derive(Clone)]
 pub enum FontInfo {
-    Simple {
-        first: i64,
-        widths: Vec<f32>,
-    },
-    Cid {
-        widths: HashMap<u16, f32>,
-        dw: f32,
-    },
+    Simple { first: i64, widths: Vec<f32> },
+    Cid { widths: HashMap<u16, f32>, dw: f32 },
     Unknown,
 }
 
@@ -252,10 +262,7 @@ fn nums_at(a: &[Object], count: usize) -> Option<Vec<f32>> {
 }
 
 /// DescendantFonts 数组 → 首个 CIDFont 字典（两跳 deref）
-pub fn descendant_cid_font<'a>(
-    doc: &'a Document,
-    d: &'a Dictionary,
-) -> Option<&'a Dictionary> {
+pub fn descendant_cid_font<'a>(doc: &'a Document, d: &'a Dictionary) -> Option<&'a Dictionary> {
     let arr: &Vec<Object> = match d.get(b"DescendantFonts") {
         Ok(Object::Array(a)) => a,
         Ok(Object::Reference(id)) => doc.get_object(*id).ok()?.as_array().ok()?,
@@ -383,9 +390,7 @@ impl<'a> Tok<'a> {
                 self.pos += 1;
             }
             if self.pos < self.data.len() && self.data[self.pos] == b'%' {
-                while self.pos < self.data.len()
-                    && !matches!(self.data[self.pos], b'\n' | b'\r')
-                {
+                while self.pos < self.data.len() && !matches!(self.data[self.pos], b'\n' | b'\r') {
                     self.pos += 1;
                 }
             } else {
@@ -455,7 +460,10 @@ impl<'a> Tok<'a> {
         if !has {
             return None;
         }
-        std::str::from_utf8(&self.data[s..self.pos]).ok()?.parse().ok()
+        std::str::from_utf8(&self.data[s..self.pos])
+            .ok()?
+            .parse()
+            .ok()
     }
 
     pub fn parse_lit_string(&mut self) -> Option<Vec<u8>> {
@@ -861,6 +869,44 @@ pub fn tj_advance(
     adv
 }
 
+/// 字符串是否全为空格（空串视为无可见字形）
+pub fn str_is_spaces(s: &[u8]) -> bool {
+    s.iter().all(|&b| b == b' ')
+}
+
+/// 一次文本显示操作的操作数是否全为纯空格串（无可见字形）。
+/// TJ 数组中的数字是字距调整、不是字形；不含任何字符串的操作数不算纯空格。
+/// 翻译工具（如 BabelDOC）会在跨中缝位置留下排版残影空格串
+/// （如 `508.389 -0 Td (          )Tj`），Acrobat 中不可见，但几何分析会把
+/// 空格字形的前进宽度算作墨迹、把右缘推过移除带而误报「墨迹横跨移除带」
+/// （homlp.pdf 第 12 页教训）。Walk 与重写器共用此判定保证口径一致；
+/// 文本矩阵推进不受影响（空格串之后的 Td/T* 流动链保持正确）
+pub fn space_only(args: &[Val]) -> bool {
+    let mut any = false;
+    for v in args {
+        match v {
+            Val::Str(s) => {
+                any = true;
+                if !str_is_spaces(s) {
+                    return false;
+                }
+            }
+            Val::Arr(items) => {
+                for it in items {
+                    if let Val::Str(s) = it {
+                        any = true;
+                        if !str_is_spaces(s) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    any
+}
+
 // ===================== 内容流遍历（收集墨迹 x 区间） =====================
 
 pub struct Walk<'a> {
@@ -933,19 +979,13 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn exec(
-        &mut self,
-        op: &str,
-        args: &[Val],
-        resources: Option<&'a Dictionary>,
-        depth: usize,
-    ) {
+    fn exec(&mut self, op: &str, args: &[Val], resources: Option<&'a Dictionary>, depth: usize) {
         match op {
             "q" | "Q" | "cm" => self.exec_state(op, args),
-            "re" | "m" | "l" | "c" | "v" | "y" | "S" | "s" | "f" | "F" | "f*" | "B"
-            | "B*" | "b" | "b*" | "W" | "W*" | "n" => self.exec_path(op, args),
-            "BT" | "ET" | "Tm" | "Td" | "TD" | "T*" | "TL" | "Tw" | "Tc" | "Tz" | "Tf"
-            | "Tj" | "TJ" | "'" | "\"" => self.exec_text(op, args, resources),
+            "re" | "m" | "l" | "c" | "v" | "y" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*"
+            | "b" | "b*" | "W" | "W*" | "n" => self.exec_path(op, args),
+            "BT" | "ET" | "Tm" | "Td" | "TD" | "T*" | "TL" | "Tw" | "Tc" | "Tz" | "Tf" | "Tj"
+            | "TJ" | "'" | "\"" => self.exec_text(op, args, resources),
             "Do" => {
                 if let Some(Val::Name(n)) = args.last() {
                     self.draw_xobject(n, resources, depth);
@@ -997,7 +1037,8 @@ impl<'a> Walk<'a> {
                     Self::num(args, 2),
                     Self::num(args, 3),
                 ) {
-                    self.path.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
+                    self.path
+                        .extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
                 }
             }
             "m" => {
@@ -1045,12 +1086,7 @@ impl<'a> Walk<'a> {
     }
 
     /// 文本：BT/ET 与状态操作（TL/Tw/Tc/Tz/Tf）；定位与显示分派到专用方法
-    fn exec_text(
-        &mut self,
-        op: &str,
-        args: &[Val],
-        resources: Option<&'a Dictionary>,
-    ) {
+    fn exec_text(&mut self, op: &str, args: &[Val], resources: Option<&'a Dictionary>) {
         match op {
             "BT" => {
                 self.in_text = true;
@@ -1118,7 +1154,10 @@ impl<'a> Walk<'a> {
             }
             "TJ" => {
                 if let Some(Val::Arr(items)) = args.last() {
-                    self.text_emit(self.tj_advance(items));
+                    // 纯空格 TJ 无墨迹：不推区间（口径见 space_only）
+                    if !space_only(args) {
+                        self.text_emit(self.tj_advance(items));
+                    }
                 }
             }
             "'" => {
@@ -1165,6 +1204,10 @@ impl<'a> Walk<'a> {
     }
 
     fn text_show(&mut self, s: &[u8]) {
+        // 纯空格串无墨迹：不推区间（Tj 与 '、" 共用；口径见 space_only）
+        if str_is_spaces(s) {
+            return;
+        }
         self.text_emit(self.string_advance(s));
     }
 
@@ -1186,12 +1229,7 @@ impl<'a> Walk<'a> {
             })
     }
 
-    fn draw_xobject(
-        &mut self,
-        name: &[u8],
-        resources: Option<&'a Dictionary>,
-        depth: usize,
-    ) {
+    fn draw_xobject(&mut self, name: &[u8], resources: Option<&'a Dictionary>, depth: usize) {
         let res = match resources {
             Some(r) => r,
             None => return,
@@ -1213,13 +1251,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Form XObject：深度/环检查 → 保存图形状态 → 递归 walk → 恢复 → 区间按 BBox 裁剪
-    fn walk_form(
-        &mut self,
-        id: ObjectId,
-        obj: &'a Object,
-        d: &'a Dictionary,
-        depth: usize,
-    ) {
+    fn walk_form(&mut self, id: ObjectId, obj: &'a Object, d: &'a Dictionary, depth: usize) {
         if depth >= 8 || !self.seen_forms.insert(id) {
             return;
         }
@@ -1232,11 +1264,10 @@ impl<'a> Walk<'a> {
             .and_then(|a| nums_at(a, 4))
             .and_then(|v| v.try_into().ok());
         let form_res = sub_dict(self.doc, d, b"Resources");
-        let data = match obj
-            .as_stream()
-            .ok()
-            .and_then(|st| st.decompressed_content().ok())
-        {
+        let data = match obj.as_stream().ok().and_then(|st| {
+            st.decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
+                .ok()
+        }) {
             Some(data) => data,
             None => return,
         };
@@ -1316,6 +1347,17 @@ pub fn detect_gap(intervals: &[(f32, f32)], x1: f32, x2: f32) -> Option<(f32, f3
 //                                 band_left + cut 开始，与 clip 裁剪区一致）
 //   跨越移除带                  → 返回 None（调用方回退 clip 方案）
 
+/// rewrite_page 的返回值：新页面内容流 + 需就地重写的内层 Form 流清单
+#[derive(Debug)]
+pub struct RewriteOutcome {
+    /// 新页面级内容流（左侧原样、右侧物理左移 cut）
+    pub content: Content,
+    /// 墨迹横跨移除带的 Form 经下探定位后需就地重写的流：(Form 对象 ID, 新流字节)。
+    /// 调用方在重写成功后写回文档（替换流内容、去掉 Filter/DecodeParms、更新
+    /// Length）。空清单表示未发生内层下探（常见情形）；此时 Form 结构原样保留
+    pub form_updates: Vec<(ObjectId, Vec<u8>)>,
+}
+
 /// 重写页面级内容流；遇到超出支持范围的语法返回 Err（回退原因，供 CLI 总结输出）
 pub fn rewrite_page<'a>(
     doc: &'a Document,
@@ -1323,12 +1365,27 @@ pub fn rewrite_page<'a>(
     res: Option<&'a Dictionary>,
     band_left: f32,
     cut: f32,
-) -> Result<Content, String> {
+) -> Result<RewriteOutcome, String> {
     let mut r = Rewriter::new(doc, res, band_left, cut);
-    match r.run(content) {
-        Some(c) => Ok(c),
+    let mut ctx = DescentCtx::default();
+    match r.run(content, &mut ctx) {
+        Some(c) => Ok(RewriteOutcome {
+            content: c,
+            form_updates: ctx.scheduled,
+        }),
         None => Err(r.reason.take().unwrap_or_else(|| "未知原因".into())),
     }
+}
+
+/// 下探重写共享上下文（穿透递归的子重写器）：当前下探链与待就地重写的 Form 流。
+/// 子重写器与父重写器共用同一份，保证环检测、重复下探守卫与引用计数守卫
+/// 看到的是同一条链
+#[derive(Default)]
+struct DescentCtx {
+    /// 当前下探中的 Form 对象 ID 链（进入下探压入、退出弹出），页面级 Do 为首层
+    path: Vec<ObjectId>,
+    /// 待就地重写的 Form 流：(对象 ID, 新字节)
+    scheduled: Vec<(ObjectId, Vec<u8>)>,
 }
 
 struct Rewriter<'a> {
@@ -1360,6 +1417,10 @@ struct Rewriter<'a> {
     cur: Option<Subpath>,
     // 回退原因（首个触发的失败点写入，run 返回 None 时由 rewrite_page 取走）
     reason: Option<String>,
+    // 本流是否实际发生过移位/包裹修正。内层 Form 下探时仅对此为 true 的
+    // Form 登记就地重写——纯包装 Form（内容只有原样通过的 Do）不重写，
+    // 其流保持原字节
+    modified: bool,
 }
 
 struct Subpath {
@@ -1393,6 +1454,7 @@ impl<'a> Rewriter<'a> {
             subpaths: Vec::new(),
             cur: None,
             reason: None,
+            modified: false,
         }
     }
 
@@ -1403,7 +1465,7 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn run(&mut self, data: &[u8]) -> Option<Content> {
+    fn run(&mut self, data: &[u8], ctx: &mut DescentCtx) -> Option<Content> {
         let mut tk = Tok { data, pos: 0 };
         let mut operands: Vec<Val> = Vec::new();
         loop {
@@ -1414,7 +1476,7 @@ impl<'a> Rewriter<'a> {
                         self.note_reason("内联图像不支持".into());
                         return None;
                     }
-                    if !self.exec(&op, &operands) {
+                    if !self.exec(&op, &operands, ctx) {
                         return None; // 原因已由 exec 及其分派记录
                     }
                     operands.clear();
@@ -1441,16 +1503,16 @@ impl<'a> Rewriter<'a> {
         })
     }
 
-    fn exec(&mut self, op: &str, args: &[Val]) -> bool {
+    fn exec(&mut self, op: &str, args: &[Val], ctx: &mut DescentCtx) -> bool {
         if self.in_text {
             // 文本块内：文本操作走定位修正；颜色/线条外观/平坦度/渲染模式/
             // 标记内容等操作不影响文本 x 定位，原样入缓冲；其余（含 cm/q/Q）→ 回退
             return match op {
                 "ET" | "Tm" | "Td" | "TD" | "T*" | "TL" | "Tw" | "Tc" | "Tz" | "Tf" | "Tj"
                 | "TJ" | "'" | "\"" => self.exec_text(op, args),
-                "g" | "G" | "rg" | "RG" | "k" | "K" | "sc" | "SC" | "scn" | "SCN" | "cs"
-                | "CS" | "gs" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "Tr" | "Ts" | "MP"
-                | "BMC" | "EMC" => {
+                "g" | "G" | "rg" | "RG" | "k" | "K" | "sc" | "SC" | "scn" | "SCN" | "cs" | "CS"
+                | "gs" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "Tr" | "Ts" | "MP" | "BMC"
+                | "EMC" => {
                     self.block.push(self.op_from(op, args));
                     true
                 }
@@ -1479,7 +1541,7 @@ impl<'a> Rewriter<'a> {
                 self.emit(op, args);
                 true
             }
-            "Do" => self.exec_do(args),
+            "Do" => self.exec_do(args, ctx),
             "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "gs" | "CS" | "cs" | "SC" | "sc" | "SCN"
             | "scn" | "g" | "G" | "rg" | "RG" | "k" | "K" | "MP" | "BMC" | "EMC" => {
                 // 颜色/线条外观等状态类与标记内容操作不产生墨迹，原样通过
@@ -1526,7 +1588,9 @@ impl<'a> Rewriter<'a> {
             }
             "Q" => {
                 if let Some(s) = self.qstack.pop() {
-                    (self.ctm, self.tfs, self.tw, self.tc, self.tz, self.tl, self.font) = s;
+                    (
+                        self.ctm, self.tfs, self.tw, self.tc, self.tz, self.tl, self.font,
+                    ) = s;
                 }
                 self.emit(op, args);
                 true
@@ -1576,12 +1640,17 @@ impl<'a> Rewriter<'a> {
                     Some(w) => w,
                     None => return false,
                 };
-                self.block
-                    .push(Operation::new("Td", vec![w.0.into(), (-self.tl + w.1).into()]));
+                self.block.push(Operation::new(
+                    "Td",
+                    vec![num_to_obj(w.0), num_to_obj(-self.tl + w.1)],
+                ));
                 true
             }
             "Tj" | "TJ" => {
-                if !self.ensure_block_position() {
+                // 纯空格显示无墨迹：跳过范围校验（不误报「文本横跨移除带」）
+                // 与合成定位 Tm，但文本矩阵照常前移保持流动链（口径与 Walk 一致）
+                let invisible = space_only(args);
+                if !invisible && !self.ensure_block_position() {
                     return false;
                 }
                 let adv = match (op, args.last()) {
@@ -1590,7 +1659,7 @@ impl<'a> Rewriter<'a> {
                     _ => None,
                 };
                 if let Some(a) = adv {
-                    if !self.check_and_advance(a) {
+                    if !self.check_and_advance(a, invisible) {
                         return false;
                     }
                 }
@@ -1605,7 +1674,8 @@ impl<'a> Rewriter<'a> {
                         return true;
                     }
                 };
-                self.next_line_show(s)
+                let invisible = space_only(args);
+                self.next_line_show(s, invisible)
             }
             "\"" => {
                 let (tw, tc, s) = match (Walk::num(args, 0), Walk::num(args, 1), args.get(2)) {
@@ -1614,24 +1684,28 @@ impl<'a> Rewriter<'a> {
                 };
                 self.tw = tw;
                 self.tc = tc;
-                self.block.push(Operation::new("Tw", vec![tw.into()]));
-                self.block.push(Operation::new("Tc", vec![tc.into()]));
-                self.next_line_show(s)
+                self.block.push(Operation::new("Tw", vec![num_to_obj(tw)]));
+                self.block.push(Operation::new("Tc", vec![num_to_obj(tc)]));
+                let invisible = space_only(args);
+                self.next_line_show(s, invisible)
             }
             _ => false,
         }
     }
 
-    /// ' 与 " 的公共尾部：换行到下一行行首（分解为 Td）并显示字符串
-    fn next_line_show(&mut self, s: &[u8]) -> bool {
+    /// ' 与 " 的公共尾部：换行到下一行行首（分解为 Td）并显示字符串；
+    /// invisible（纯空格显示）跳过范围校验、文本矩阵照常前移
+    fn next_line_show(&mut self, s: &[u8], invisible: bool) -> bool {
         let w = match self.rel_move(0.0, -self.tl) {
             Some(w) => w,
             None => return false,
         };
-        self.block
-            .push(Operation::new("Td", vec![w.0.into(), (-self.tl + w.1).into()]));
+        self.block.push(Operation::new(
+            "Td",
+            vec![num_to_obj(w.0), num_to_obj(-self.tl + w.1)],
+        ));
         let adv = self.string_advance(s);
-        if !self.check_and_advance(adv) {
+        if !self.check_and_advance(adv, invisible) {
             return false;
         }
         self.block.push(Operation::new("Tj", vec![str_obj(s)]));
@@ -1666,6 +1740,9 @@ impl<'a> Rewriter<'a> {
                 return false;
             }
         };
+        if s_t < 0.0 {
+            self.modified = true;
+        }
         let (de, df) = if s_t == 0.0 {
             (0.0, 0.0)
         } else {
@@ -1729,6 +1806,9 @@ impl<'a> Rewriter<'a> {
                 return None;
             }
         };
+        if s_t < 0.0 {
+            self.modified = true;
+        }
         let s_p = self.last_side.unwrap_or(0.0);
         let delta = s_t - s_p;
         let r = if delta == 0.0 {
@@ -1761,6 +1841,7 @@ impl<'a> Rewriter<'a> {
             }
         };
         if s_t < 0.0 {
+            self.modified = true;
             let det = ptm.a * ptm.d - ptm.b * ptm.c;
             if det.abs() < 1e-9 {
                 self.note_reason("文本块定位: CTM 退化".into());
@@ -1770,12 +1851,12 @@ impl<'a> Rewriter<'a> {
             self.block.push(Operation::new(
                 "Tm",
                 vec![
-                    self.tlm.a.into(),
-                    self.tlm.b.into(),
-                    self.tlm.c.into(),
-                    self.tlm.d.into(),
-                    (self.tlm.e + de).into(),
-                    (self.tlm.f + df).into(),
+                    num_to_obj(self.tlm.a),
+                    num_to_obj(self.tlm.b),
+                    num_to_obj(self.tlm.c),
+                    num_to_obj(self.tlm.d),
+                    num_to_obj(self.tlm.e + de),
+                    num_to_obj(self.tlm.f + df),
                 ],
             ));
         }
@@ -1783,13 +1864,14 @@ impl<'a> Rewriter<'a> {
         true
     }
 
-    /// 显示操作的范围校验 + 文本矩阵前移
-    fn check_and_advance(&mut self, adv: f32) -> bool {
+    /// 显示操作的范围校验 + 文本矩阵前移；invisible（纯空格显示，无可见
+    /// 字形）跳过范围校验但仍前移文本矩阵（口径见 space_only）
+    fn check_and_advance(&mut self, adv: f32, invisible: bool) -> bool {
         let ptm = Mat::mul(self.tm, self.ctm);
         let x0 = ptm.e;
         let x1 = x0 + adv * ptm.a;
         let (lo, hi) = (x0.min(x1), x0.max(x1));
-        if !(hi < self.band_left || lo > self.band_left + self.cut) {
+        if !invisible && !(hi < self.band_left || lo > self.band_left + self.cut) {
             self.note_reason(format!(
                 "文本横跨移除带：x=[{:.1}, {:.1}]，带=[{:.1}, {:.1}]",
                 lo,
@@ -1847,10 +1929,7 @@ impl<'a> Rewriter<'a> {
                     Walk::num(args, 2),
                     Walk::num(args, 3),
                 ) {
-                    self.start_subpath(
-                        vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
-                        opn,
-                    );
+                    self.start_subpath(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], opn);
                 } else {
                     self.preamble.push(opn);
                 }
@@ -1867,7 +1946,11 @@ impl<'a> Rewriter<'a> {
             }
             "l" | "c" | "v" | "y" => {
                 let opn = self.op_from(op, args);
-                let n = if op == "l" { 1 } else { if op == "c" { 3 } else { 2 } };
+                let n = if op == "l" {
+                    1
+                } else {
+                    if op == "c" { 3 } else { 2 }
+                };
                 let pts: Vec<(f32, f32)> = (0..n)
                     .map(|i| (Walk::num(args, i * 2), Walk::num(args, i * 2 + 1)))
                     .filter_map(|(a, b)| a.zip(b).map(|(x, y)| (x, y)))
@@ -1901,10 +1984,7 @@ impl<'a> Rewriter<'a> {
         if let Some(c) = self.cur.take() {
             self.subpaths.push(c);
         }
-        self.cur = Some(Subpath {
-            pts,
-            ops: vec![op],
-        });
+        self.cur = Some(Subpath { pts, ops: vec![op] });
     }
 
     fn end_path(&mut self, op: &str, args: &[Val]) -> bool {
@@ -1934,7 +2014,10 @@ impl<'a> Rewriter<'a> {
             return false;
         }
         let wv = match (shift, self.shift_vec()) {
-            (true, Some(w)) => w,
+            (true, Some(w)) => {
+                self.modified = true;
+                w
+            }
             (true, None) => {
                 self.note_reason("路径移位: CTM 退化".into());
                 return false;
@@ -1945,7 +2028,10 @@ impl<'a> Rewriter<'a> {
             self.out.push(o);
         }
         for sp in self.subpaths.drain(..) {
-            if shift && !sp.pts.is_empty() && x_extents(self.ctm, &sp.pts).0 > self.band_left + self.cut {
+            if shift
+                && !sp.pts.is_empty()
+                && x_extents(self.ctm, &sp.pts).0 > self.band_left + self.cut
+            {
                 for mut o in sp.ops {
                     shift_path_op(&mut o, wv);
                     self.out.push(o);
@@ -1959,7 +2045,7 @@ impl<'a> Rewriter<'a> {
     }
 
     /// Do：Form 用临时 Walk 量测真实墨迹范围（与空白检测同口径），Image 按单位正方形
-    fn exec_do(&mut self, args: &[Val]) -> bool {
+    fn exec_do(&mut self, args: &[Val], ctx: &mut DescentCtx) -> bool {
         let name = match args.last() {
             Some(Val::Name(n)) => n.clone(),
             _ => {
@@ -1974,7 +2060,7 @@ impl<'a> Rewriter<'a> {
                 return true;
             }
         };
-        let (_, obj) = match find_xobject(self.doc, res, &name) {
+        let (fid, obj) = match find_xobject(self.doc, res, &name) {
             Some(x) => x,
             None => {
                 self.emit("Do", args);
@@ -1990,7 +2076,7 @@ impl<'a> Rewriter<'a> {
         };
         let subtype = d.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
         match subtype {
-            Some(s) if s == b"Form" => self.do_form(obj, d, args),
+            Some(s) if s == b"Form" => self.do_form(fid, obj, d, args, ctx),
             Some(s) if s == b"Image" => {
                 let matrix = Walk::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
                 let c = Mat::mul(matrix, self.ctm);
@@ -2005,14 +2091,20 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    fn do_form(&mut self, obj: &'a Object, d: &'a Dictionary, args: &[Val]) -> bool {
+    fn do_form(
+        &mut self,
+        fid: ObjectId,
+        obj: &'a Object,
+        d: &'a Dictionary,
+        args: &[Val],
+        ctx: &mut DescentCtx,
+    ) -> bool {
         let matrix = Walk::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
         let combined = Mat::mul(matrix, self.ctm);
-        let data = match obj
-            .as_stream()
-            .ok()
-            .and_then(|st| st.decompressed_content().ok())
-        {
+        let data = match obj.as_stream().ok().and_then(|st| {
+            st.decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
+                .ok()
+        }) {
             Some(data) => data,
             None => {
                 self.emit("Do", args);
@@ -2041,7 +2133,98 @@ impl<'a> Rewriter<'a> {
             lo = lo.min(a);
             hi = hi.max(b);
         }
-        self.emit_shifted(args, lo, hi)
+        if hi < self.band_left || lo > self.band_left + self.cut {
+            return self.emit_shifted(args, lo, hi);
+        }
+        // 联合范围跨带：同一 Form 内混有左右两团内容（如 BabelDOC 把右栏
+        // 副本混入左栏 Form），联合无法整体平移——下探 Form 内容流，在 Form
+        // 局部坐标中逐操作分类，右侧内容在 Form 流内物理左移（见 descend_form）
+        self.descend_form(fid, args, combined, &data, form_res, ctx)
+    }
+
+    /// 墨迹横跨移除带的 Form 下探重写：对其内容流运行子重写器（设备空间
+    /// 移除带与平移量不变、文本状态继承），右侧内容在 Form 流内左移，Form
+    /// 的 Do 调用点原样发射。子重写器未发生任何移位（纯包装 Form）时不登记
+    /// 重写，其流保持原字节。
+    /// 安全守卫（不满足时保守回退，原因记录为首个触发点）：
+    /// - 循环引用（Form 经内容流引用自身）或下探嵌套超过 `MAX_FORM_DESCENT`
+    /// - 同一 Form 在本页被多次下探（就地重写无法为多个 Do 提供不同平移）
+    /// - 下探链上任一 Form 全文档引用计数不为 1（就地重写会波及引用同一
+    ///   Form 的其他页面）
+    fn descend_form(
+        &mut self,
+        fid: ObjectId,
+        args: &[Val],
+        combined: Mat,
+        data: &[u8],
+        form_res: Option<&'a Dictionary>,
+        ctx: &mut DescentCtx,
+    ) -> bool {
+        if ctx.path.contains(&fid) {
+            self.note_reason("Form 循环引用，无法下探重写".into());
+            return false;
+        }
+        if ctx.path.len() >= MAX_FORM_DESCENT {
+            self.note_reason("Form 下探嵌套超过深度上限".into());
+            return false;
+        }
+        if ctx.scheduled.iter().any(|(id, _)| *id == fid) {
+            self.note_reason("同一 Form 在本页被多次下探，无法就地重写".into());
+            return false;
+        }
+        ctx.path.push(fid);
+        // 子重写器：从 Form 局部坐标出发（Form Matrix × 当前 CTM），文本状态
+        // 继承，保证度量口径与第一遍及本层一致
+        let mut child = Rewriter::new(self.doc, form_res, self.band_left, self.cut);
+        child.ctm = combined;
+        child.tfs = self.tfs;
+        child.tw = self.tw;
+        child.tc = self.tc;
+        child.tz = self.tz;
+        child.tl = self.tl;
+        child.font = self.font;
+        let child_out = child.run(data, ctx);
+        ctx.path.pop();
+        match child_out {
+            Some(content) => {
+                if child.modified {
+                    // 本 Form 流需要就地重写：下探链（含本 Form）必须全文档
+                    // 引用计数均为 1，否则重写会波及其他页面
+                    let mut chain = ctx.path.clone();
+                    chain.push(fid);
+                    for &p in &chain {
+                        let n = count_references(self.doc, p);
+                        if n != 1 {
+                            self.note_reason(format!(
+                                "XObject 被全文档引用 {} 次（共享 Form），无法就地重写",
+                                n
+                            ));
+                            return false;
+                        }
+                    }
+                    match content.encode() {
+                        Ok(bytes) => ctx.scheduled.push((fid, bytes)),
+                        Err(e) => {
+                            self.note_reason(format!("编码 Form 内容流失败：{}", e));
+                            return false;
+                        }
+                    }
+                }
+                // Form 流无论是否被重写，Do 调用点都原样发射
+                self.emit("Do", args);
+                true
+            }
+            None => {
+                // 子重写失败：冒泡 Form 内部的首个失败点（比笼统「跨带」更具体）
+                match child.reason.take() {
+                    Some(r) => self.note_reason(r),
+                    None => {
+                        self.note_reason("Form 下探重写失败".into());
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// 按设备 x 范围发射 Do：全左原样、全右包 q/cm/Q 移位、跨带回退
@@ -2058,16 +2241,17 @@ impl<'a> Rewriter<'a> {
                     return false;
                 }
             };
+            self.modified = true;
             self.out.push(Operation::new("q", vec![]));
             self.out.push(Operation::new(
                 "cm",
                 vec![
-                    1.0.into(),
-                    0.0.into(),
-                    0.0.into(),
-                    1.0.into(),
-                    wv.0.into(),
-                    wv.1.into(),
+                    num_to_obj(1.0),
+                    num_to_obj(0.0),
+                    num_to_obj(0.0),
+                    num_to_obj(1.0),
+                    num_to_obj(wv.0),
+                    num_to_obj(wv.1),
                 ],
             ));
             self.out.push(opn);
@@ -2126,13 +2310,46 @@ impl<'a> Rewriter<'a> {
     }
 }
 
-/// Val → lopdf Object（字符串用字面量形式，write_string 会自动转义）
+/// Val → lopdf Object（字符串用字面量形式，write_string 会自动转义）；
+/// 数值经 [num_to_obj] 规范化（整数值写整数形式）
 pub fn val_to_obj(v: &Val) -> Object {
     match v {
-        Val::Num(n) => Object::Real(*n),
+        Val::Num(n) => num_to_obj(*n),
         Val::Name(n) => Object::Name(n.clone()),
         Val::Str(s) => Object::String(s.clone(), StringFormat::Literal),
         Val::Arr(items) => Object::Array(items.iter().map(val_to_obj).collect()),
+    }
+}
+
+/// f32 数值操作数 → lopdf Object：**整数值写整数形式**。
+/// PDF 规范要求 `J`/`j`（线帽/线连接）的操作数为整数，gs 对 `1.0 J` 会报
+/// 「found real number when expecting int」并自行修复；整数形式也是最紧凑、
+/// 最常见生产者的写法。非整数经 `From<f32>` 加宽为 Real：取最短可回读十进制，
+/// 避免 `0.1f32 as f64` 写出 `0.10000000149011612` 这类脏数字
+pub fn num_to_obj(n: f32) -> Object {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e18 {
+        Object::Integer(n as i64)
+    } else {
+        n.into()
+    }
+}
+
+/// f64 数值（移位计算结果）→ lopdf Object，规范化规则同 [num_to_obj]；
+/// 非整数直接写 Real（值已是加宽后的 f64，保留其现有精度）
+fn f64_to_obj(v: f64) -> Object {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.0e18 {
+        Object::Integer(v as i64)
+    } else {
+        Object::Real(v)
+    }
+}
+
+/// 读取数值操作数（Real/Integer 皆可）
+fn read_num_obj(o: &Object) -> Option<f64> {
+    match o {
+        Object::Real(v) => Some(*v),
+        Object::Integer(v) => Some(*v as f64),
+        _ => None,
     }
 }
 
@@ -2141,12 +2358,14 @@ fn str_obj(s: &[u8]) -> Object {
     Object::String(s.to_vec(), StringFormat::Literal)
 }
 
-/// 将操作符第 idx 个数字操作数加上 delta（此处生成的操作数均为 Real）
+/// 将操作符第 idx 个数字操作数加上 delta（Real/Integer 皆可移位，
+/// 结果经 [f64_to_obj] 规范化重写——整数值仍写整数形式）
 pub fn add_to_real(op: &mut Operation, idx: usize, delta: f32) {
-    if delta != 0.0 {
-        if let Some(Object::Real(v)) = op.operands.get_mut(idx) {
-            *v += delta;
-        }
+    if delta == 0.0 {
+        return;
+    }
+    if let Some(v) = op.operands.get(idx).and_then(read_num_obj) {
+        op.operands[idx] = f64_to_obj(v + delta as f64);
     }
 }
 
@@ -2159,11 +2378,14 @@ pub fn shift_path_op(op: &mut Operation, w: (f32, f32)) {
         _ => return,
     };
     for &(xi, yi) in idx {
-        if let Some(Object::Real(v)) = op.operands.get_mut(xi) {
-            *v += w.0;
-        }
-        if let Some(Object::Real(v)) = op.operands.get_mut(yi) {
-            *v += w.1;
+        for (i, d) in [(xi, w.0), (yi, w.1)] {
+            // 零分量不动操作数（与 add_to_real 的 delta==0 跳过口径一致）
+            if d == 0.0 {
+                continue;
+            }
+            if let Some(v) = op.operands.get(i).and_then(read_num_obj) {
+                op.operands[i] = f64_to_obj(v + d as f64);
+            }
         }
     }
 }
@@ -2248,7 +2470,10 @@ pub fn build_summary(
         lines.push(
             "以下页面回退传统方案（内容存在两份，文本层 ×2，编辑工具中段落可能被拆块）:".into(),
         );
-        for o in outcomes.iter().filter(|o| o.kind == PageOutcomeKind::Fallback) {
+        for o in outcomes
+            .iter()
+            .filter(|o| o.kind == PageOutcomeKind::Fallback)
+        {
             lines.push(format!(
                 "  - 第 {} 页: {}",
                 o.page_num,
@@ -2258,7 +2483,10 @@ pub fn build_summary(
     }
     if skipped > 0 {
         lines.push("以下页面被跳过:".into());
-        for o in outcomes.iter().filter(|o| o.kind == PageOutcomeKind::Skipped) {
+        for o in outcomes
+            .iter()
+            .filter(|o| o.kind == PageOutcomeKind::Skipped)
+        {
             lines.push(format!(
                 "  - 第 {} 页: {}",
                 o.page_num,
@@ -2282,7 +2510,7 @@ pub fn build_form_stream(
         "Type" => "XObject",
         "Subtype" => "Form",
         "FormType" => 1,
-        "BBox" => vec![x1.into(), y1.into(), x2.into(), y2.into()],
+        "BBox" => vec![num_to_obj(x1), num_to_obj(y1), num_to_obj(x2), num_to_obj(y2)],
     };
     // 将 Resources 复制到 Form XObject，确保字体等资源可用
     if let Ok(res_dict) = resources.as_dict() {
@@ -2341,35 +2569,43 @@ pub fn build_crop_content(
         operations: vec![
             // ===== 左半边：保留 [x1, band_left] =====
             Operation::new("q", vec![]),
-            Operation::new("re", vec![
-                x1.into(),
-                y1.into(),
-                (band_left - x1).into(),
-                height.into()
-            ]),
+            Operation::new(
+                "re",
+                vec![
+                    num_to_obj(x1),
+                    num_to_obj(y1),
+                    num_to_obj(band_left - x1),
+                    num_to_obj(height),
+                ],
+            ),
             Operation::new("W", vec![]),
             Operation::new("n", vec![]),
             Operation::new("Do", vec![Object::Name(form_name.to_vec())]),
             Operation::new("Q", vec![]),
-
             // ===== 右半边：保留 [band_right, x2]，整体左移 cut =====
             Operation::new("q", vec![]),
-            Operation::new("re", vec![
-                band_left.into(),
-                y1.into(),
-                (x2 - cut - band_left).into(),
-                height.into()
-            ]),
+            Operation::new(
+                "re",
+                vec![
+                    num_to_obj(band_left),
+                    num_to_obj(y1),
+                    num_to_obj(x2 - cut - band_left),
+                    num_to_obj(height),
+                ],
+            ),
             Operation::new("W", vec![]),
             Operation::new("n", vec![]),
-            Operation::new("cm", vec![
-                1.0.into(),
-                0.0.into(),
-                0.0.into(),
-                1.0.into(),
-                (-cut).into(),
-                0.0.into()
-            ]),
+            Operation::new(
+                "cm",
+                vec![
+                    num_to_obj(1.0),
+                    num_to_obj(0.0),
+                    num_to_obj(0.0),
+                    num_to_obj(1.0),
+                    num_to_obj(-cut),
+                    num_to_obj(0.0),
+                ],
+            ),
             Operation::new("Do", vec![Object::Name(form_name.to_vec())]),
             Operation::new("Q", vec![]),
         ],
@@ -2389,19 +2625,25 @@ pub fn update_page_boxes(
 ) {
     if let Ok(Object::Dictionary(d)) = doc.get_object_mut(page_id) {
         d.set("Contents", Object::Reference(new_content_id));
-        d.set("MediaBox", Object::Array(vec![
-            x1.into(),
-            y1.into(),
-            (x2 - cut).into(),
-            y2.into()
-        ]));
+        d.set(
+            "MediaBox",
+            Object::Array(vec![
+                num_to_obj(x1),
+                num_to_obj(y1),
+                num_to_obj(x2 - cut),
+                num_to_obj(y2),
+            ]),
+        );
         if d.has(b"CropBox") {
-            d.set("CropBox", Object::Array(vec![
-                x1.into(),
-                y1.into(),
-                (x2 - cut).into(),
-                y2.into()
-            ]));
+            d.set(
+                "CropBox",
+                Object::Array(vec![
+                    num_to_obj(x1),
+                    num_to_obj(y1),
+                    num_to_obj(x2 - cut),
+                    num_to_obj(y2),
+                ]),
+            );
         }
         d.remove(b"TrimBox");
         d.remove(b"BleedBox");

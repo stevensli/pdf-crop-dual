@@ -6,8 +6,8 @@ use common::{
     count_text_codepoints, gs_available, page_resources, page_tree, render_pgm_page,
     render_txt_file, render_txt_page, run_tool, tmp_file, type1_font,
 };
-use lopdf::{dictionary, Document, Dictionary, Object, ObjectId, Stream};
-use pdf_crop_dual::{detect_gap, get_mediabox, page_resources_dict, Walk};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use pdf_crop_dual::{Walk, detect_gap, get_mediabox, page_resources_dict};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -215,7 +215,8 @@ fn e2e_超宽收敛到最小空白() {
 fn e2e_格式保留结构() {
     let input = test_pdf();
     let out = tmp_file("out100b.pdf");
-    let (code, _stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    let (code, _stdout, stderr) =
+        run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let in_doc = Document::load(input).expect("加载 test.pdf");
     let out_doc = Document::load(&out).expect("加载输出 PDF");
@@ -249,14 +250,20 @@ fn e2e_格式保留结构() {
             );
             let extra: Vec<&Vec<u8>> = out_keys.difference(&in_keys).collect();
             assert_eq!(extra.len(), 1);
-            assert!(extra[0].starts_with(b"FormX"), "意外新增条目: {:?}", extra[0]);
+            assert!(
+                extra[0].starts_with(b"FormX"),
+                "意外新增条目: {:?}",
+                extra[0]
+            );
             assert_fallback_content(&out_doc, out_id, extra[0], 100.0);
         }
     }
     // test.pdf 基线：71 个 gap 页 + 3 个回退页（第 30/48/74 页）
     assert_eq!(n_gap, 71);
     assert_eq!(n_fb, 3);
-    let fb: Vec<u32> = (1..=74).filter(|n| gaps[(n - 1) as usize].is_none()).collect();
+    let fb: Vec<u32> = (1..=74)
+        .filter(|n| gaps[(n - 1) as usize].is_none())
+        .collect();
     assert_eq!(fb, vec![30, 48, 74]);
 }
 // ===================== gs 依赖测试（gs 缺失时跳过） =====================
@@ -269,7 +276,8 @@ fn e2e_文本层1倍() {
     }
     let input = test_pdf();
     let out = tmp_file("out100txt.pdf");
-    let (code, _stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    let (code, _stdout, stderr) =
+        run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // 总量 1×：每页内容在输出中恰好出现一次（gs 10.x txtwrite 无页分隔符，
     // 故按总量断言；空白回退页贡献 0 码点，其 2× 不改变总量）
@@ -280,7 +288,10 @@ fn e2e_文本层1倍() {
     for page in [1u32, 6, 46] {
         let o_cp = count_text_codepoints(&render_txt_page(input, page));
         let n_cp = count_text_codepoints(&render_txt_page(&out, page));
-        assert_eq!(n_cp, o_cp, "第 {page} 页（gap）文本层应 1×：{o_cp} → {n_cp}");
+        assert_eq!(
+            n_cp, o_cp,
+            "第 {page} 页（gap）文本层应 1×：{o_cp} → {n_cp}"
+        );
     }
 }
 
@@ -343,7 +354,8 @@ fn e2e_像素手工裁剪全等() {
     }
     let input = test_pdf();
     let out = tmp_file("out100px.pdf");
-    let (code, _stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    let (code, _stdout, stderr) =
+        run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let gaps = page_gaps(&Document::load(input).expect("加载 test.pdf"));
     const CUT: usize = 100;
@@ -360,7 +372,11 @@ fn e2e_像素手工裁剪全等() {
         let o = render_pgm_page(input, page);
         let n = render_pgm_page(&out, page);
         assert_eq!(n.width, 1008 - CUT, "第 {page} 页输出宽");
-        assert_eq!(n, o.manual_crop(left_cols, CUT), "第 {page} 页应逐像素等于原始页手工裁剪");
+        assert_eq!(
+            n,
+            o.manual_crop(left_cols, CUT),
+            "第 {page} 页应逐像素等于原始页手工裁剪"
+        );
     }
 }
 
@@ -372,7 +388,8 @@ fn e2e_墨迹范围左移() {
     }
     let input = test_pdf();
     let out = tmp_file("out100dx.pdf");
-    let (code, _stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    let (code, _stdout, stderr) =
+        run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     for page in [1u32, 6, 9, 46, 30, 48, 74] {
         let o = render_pgm_page(input, page);
@@ -398,7 +415,8 @@ fn e2e_全部页像素全等() {
     }
     let input = test_pdf();
     let out = tmp_file("out100all.pdf");
-    let (code, _stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    let (code, _stdout, stderr) =
+        run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let gaps = page_gaps(&Document::load(input).expect("加载 test.pdf"));
     const CUT: usize = 100;
@@ -412,6 +430,81 @@ fn e2e_全部页像素全等() {
         let left_cols = band_left.ceil() as usize;
         let o = render_pgm_page(input, page);
         let n = render_pgm_page(&out, page);
-        assert_eq!(n, o.manual_crop(left_cols, CUT), "第 {page} 页像素应全等于手工裁剪");
+        assert_eq!(
+            n,
+            o.manual_crop(left_cols, CUT),
+            "第 {page} 页像素应全等于手工裁剪"
+        );
+    }
+}
+
+// ===================== homlp.pdf（BabelDOC 真实文档）下探重写验证 =====================
+
+/// homlp.pdf（875 页真实文档，已 gitignore，用户本地夹具）；缺失时返回 None，测试自动跳过
+fn homlp_pdf() -> Option<&'static Path> {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("homlp.pdf");
+        p.exists().then(|| p.to_path_buf())
+    })
+    .as_deref()
+}
+
+#[test]
+#[ignore = "homlp.pdf 为 73MB 真实文档，全档处理与渲染较慢；手动运行: cargo test --test e2e -- --ignored"]
+fn e2e_homlp_下探页12与169() {
+    let Some(input) = homlp_pdf() else {
+        eprintln!("跳过 homlp 下探验证：homlp.pdf 不存在");
+        return;
+    };
+    if !gs_available() {
+        eprintln!("跳过 e2e_homlp_下探页12与169：系统未安装 gs（ghostscript）");
+        return;
+    }
+    let out = tmp_file("homlp-out100.pdf");
+    let (code, stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // 第 12/169 页曾因「墨迹横跨移除带」回退，修复后应走格式保留重写：
+    // 12 页为纯空格残影串不再计墨迹（Form 全左原样通过）；
+    // 169 页为包装 Form 内含右栏副本，下探内层 Form 就地平移
+    for page in [12u32, 169] {
+        assert!(
+            !stdout.contains(&format!("第 {page} 页重写失败")),
+            "第 {page} 页不应再回退"
+        );
+        assert!(
+            !stdout.contains(&format!("- 第 {page}:")),
+            "第 {page} 页不应出现在回退清单"
+        );
+    }
+    assert!(
+        stdout.contains("第 169 页：内层 Form 下探重写"),
+        "第 169 页应走内层 Form 下探路径"
+    );
+    let doc = Document::load(input).expect("加载 homlp.pdf");
+    let gaps = page_gaps(&doc);
+    drop(doc);
+    const CUT: usize = 100;
+    for page in [12u32, 169] {
+        let i = (page - 1) as usize;
+        let (l, r) = gaps[i].expect("第 12/169 页应检测到空白");
+        // 移除带位置：与 main.rs rebuild_page 同公式
+        let band_left = (l + r) / 2.0 - CUT as f32 / 2.0;
+        let left_cols = band_left.ceil() as usize;
+        let o = render_pgm_page(input, page);
+        let n = render_pgm_page(&out, page);
+        assert_eq!(n.width, 1008 - CUT, "第 {page} 页输出宽");
+        assert_eq!(
+            n,
+            o.manual_crop(left_cols, CUT),
+            "第 {page} 页应逐像素等于原始页手工裁剪"
+        );
+        // 文本层数码点数与原始页一致：内容只存在一份（含 BabelDOC 自带的
+        // 右栏重叠副本），没有因回退封装新增副本
+        assert_eq!(
+            count_text_codepoints(&render_txt_page(&out, page)),
+            count_text_codepoints(&render_txt_page(input, page)),
+            "第 {page} 页文本层数码点数应与原始页一致"
+        );
     }
 }

@@ -1,7 +1,6 @@
 //! Walk 内容流遍历单元测试（墨迹 x 区间收集、Form/Image、文本定位、边界情形）
 #![allow(non_snake_case)]
 
-
 mod common;
 
 use common::{form_xobject, image_xobject, page_resources, type1_font};
@@ -38,7 +37,11 @@ fn walk(doc: &Document, content: &str, res: Option<&Dictionary>) -> Vec<(f32, f3
 fn 文本无字体按1em() {
     // F9 不存在 → 字宽回退 1em：'A'+'B' = 20
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F9 10 Tf 100 500 Td (AB) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F9 10 Tf 100 500 Td (AB) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 120.0)]);
 }
 
@@ -46,7 +49,11 @@ fn 文本无字体按1em() {
 fn 文本Tm绝对定位() {
     // 'A' = 500@12pt = 6
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 12 Tf 1 0 0 1 200 100 Tm (A) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 12 Tf 1 0 0 1 200 100 Tm (A) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(200.0, 206.0)]);
 }
 
@@ -54,14 +61,22 @@ fn 文本Tm绝对定位() {
 fn Td偏移在文本空间经Tm缩放() {
     // Tm 线性部分 (2,2)：Td(50,0) → e' = 50*2 + 100 = 200；advance 也乘 ptm.a=2
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 2 0 0 2 100 100 Tm 50 0 Td (A) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 2 0 0 2 100 100 Tm 50 0 Td (A) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(200.0, 210.0)]);
 }
 
 #[test]
 fn Td叠加在Tm之后() {
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 1 0 0 1 100 500 Tm 50 0 Td (A) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 1 0 0 1 100 500 Tm 50 0 Td (A) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(150.0, 155.0)]);
 }
 
@@ -93,22 +108,63 @@ fn CTM缩放影响advance() {
 fn TJ数组缩进计入() {
     // A=5, -500/1000*10=-5, B=10 → 10
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 100 500 Td [(A) -500 (B)] TJ ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td [(A) -500 (B)] TJ ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 110.0)]);
+}
+
+#[test]
+fn 纯空格显示不计墨迹() {
+    // BabelDOC 翻译残影：右栏原点处的纯空格 show 串不参与墨迹区间统计，
+    // 否则左栏 Form 的墨迹右缘被拉到右栏、空白检测误报「无清晰空白」
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // 左栏文本 [100,115] + 纯空格 Td 到 x=600 后显示：区间只含左栏
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td (AB) Tj 500 0 Td (     ) Tj ET",
+        Some(res),
+    );
+    assert_eq!(iv, vec![(100.0, 115.0)]);
+    // TJ 数组全空格：同样不计
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td [( ) -500 (  )] TJ ET",
+        Some(res),
+    );
+    assert_eq!(iv, Vec::<(f32, f32)>::new());
+    // 混合数组（含可见字形 'A'）：正常计入（A=5, 缩进-5, 空格=5, B=10 → 15）
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td [(A) -500 ( ) (B)] TJ ET",
+        Some(res),
+    );
+    assert_eq!(iv, vec![(100.0, 115.0)]);
 }
 
 #[test]
 fn Tw不额外加到非空格字形() {
     // 项目口径：str_advance 仅空格按 Tz/100·Tw 加宽，Tw 不逐字形累加
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 2 Tw 100 500 Td (AB) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 2 Tw 100 500 Td (AB) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 115.0)]);
 }
 
 #[test]
 fn Tc每字形累加() {
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 1 Tc 100 500 Td (AB) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 1 Tc 100 500 Td (AB) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 117.0)]);
 }
 
@@ -116,7 +172,11 @@ fn Tc每字形累加() {
 fn Tz仅对空格生效() {
     // A: 5, 空格: 5+200/100*2 = 9, B: 10 → 24（Tz 系数 tz/100，Tw 仅经空格项生效）
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 2 Tw 200 Tz 100 500 Td (A B) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 2 Tw 200 Tz 100 500 Td (A B) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 124.0)]);
 }
 
@@ -125,7 +185,11 @@ fn 双引号先应用TwTc再换行显示() {
     // " (aw, ac, s)：先设 tw/tc 再换行显示（x 保持行首）；A=6, 空格=8, B=11 → 25
     // 回归（忽略 aw/ac）→ 20 → (100,120)
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 100 500 Td 2 1 (A B) \" ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td 2 1 (A B) \" ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 125.0)]);
 }
 
@@ -133,7 +197,11 @@ fn 双引号先应用TwTc再换行显示() {
 fn 单引号换行显示用当前TwTc() {
     // ' 取显示时刻的当前 tw/tc；回归（忽略 Tw/Tc）→ 20 → (100,120)
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 2 Tw 1 Tc 100 500 Td (A B) ' ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 2 Tw 1 Tc 100 500 Td (A B) ' ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 125.0)]);
 }
 
@@ -142,7 +210,11 @@ fn 星号换行x仍从行首起() {
     // T* 仅下移一行，x 保持行首；两行均 AB=15
     // 回归（T* 带 x 位移）→ 第二行始于 115 → (115,130)
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 12 TL 100 500 Td (AB) Tj T* (AB) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 12 TL 100 500 Td (AB) Tj T* (AB) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(100.0, 115.0), (100.0, 115.0)]);
 }
 
@@ -151,7 +223,11 @@ fn TD含x分量相对定位() {
     // TD(tx,ty)：行起点移动 (tx,ty) 并同时设 TL=-ty；x=100+10=110
     // 回归（TD 被忽略）→ (100,105)
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "BT /F1 10 Tf 100 500 Td 10 -12 TD (A) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td 10 -12 TD (A) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(110.0, 115.0)]);
 }
 
@@ -205,7 +281,11 @@ fn W丢弃路径() {
 #[test]
 fn qQ恢复图形状态() {
     let (doc, _) = doc_with_font();
-    let iv = walk(&doc, "q 1 0 0 1 100 0 cm 0 0 m 10 0 l S Q 20 0 m 30 0 l S", None);
+    let iv = walk(
+        &doc,
+        "q 1 0 0 1 100 0 cm 0 0 m 10 0 l S Q 20 0 m 30 0 l S",
+        None,
+    );
     assert_eq!(iv, vec![(100.0, 110.0), (20.0, 30.0)]);
 }
 
@@ -245,7 +325,13 @@ fn y追加两点() {
 #[test]
 fn Form按Matrix定位() {
     let mut doc = Document::new();
-    let f = form_xobject(&mut doc, b"0 0 100 10 re f", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), Some([0.0, 0.0, 100.0, 10.0]), None);
+    let f = form_xobject(
+        &mut doc,
+        b"0 0 100 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        Some([0.0, 0.0, 100.0, 10.0]),
+        None,
+    );
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let iv = walk(&doc, "/Fl Do", Some(res_of(&doc, res_id)));
@@ -256,7 +342,13 @@ fn Form按Matrix定位() {
 fn Form按BBox裁剪() {
     let mut doc = Document::new();
     // 内容宽 200，BBox 只给 100 → 裁掉右半
-    let f = form_xobject(&mut doc, b"0 0 200 10 re f", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), Some([0.0, 0.0, 100.0, 10.0]), None);
+    let f = form_xobject(
+        &mut doc,
+        b"0 0 200 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        Some([0.0, 0.0, 100.0, 10.0]),
+        None,
+    );
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let iv = walk(&doc, "/Fl Do", Some(res_of(&doc, res_id)));
@@ -266,7 +358,13 @@ fn Form按BBox裁剪() {
 #[test]
 fn Form无BBox不裁剪() {
     let mut doc = Document::new();
-    let f = form_xobject(&mut doc, b"0 0 200 10 re f", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), None, None);
+    let f = form_xobject(
+        &mut doc,
+        b"0 0 200 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        None,
+        None,
+    );
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let iv = walk(&doc, "/Fl Do", Some(res_of(&doc, res_id)));
@@ -277,10 +375,18 @@ fn Form无BBox不裁剪() {
 fn Form内文本用自身字体() {
     let mut doc = Document::new();
     let mut fw = vec![0.0f32; 35];
-    fw[0] = 500.0; fw[33] = 500.0; fw[34] = 1000.0;
+    fw[0] = 500.0;
+    fw[33] = 500.0;
+    fw[34] = 1000.0;
     let ffont = type1_font(&mut doc, 32, &fw);
     let fres = page_resources(&[(b"F1", ffont)], &[]);
-    let f = form_xobject(&mut doc, b"BT /F1 10 Tf 10 0 Td (AB) Tj ET", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), None, Some(&fres));
+    let f = form_xobject(
+        &mut doc,
+        b"BT /F1 10 Tf 10 0 Td (AB) Tj ET",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        None,
+        Some(&fres),
+    );
     let pres = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(pres));
     let iv = walk(&doc, "/Fl Do", Some(res_of(&doc, res_id)));
@@ -296,10 +402,20 @@ fn Form内qQ平衡的cm不外泄() {
     let mut widths = vec![0.0f32; 35];
     widths[33] = 500.0; // 'A'
     let f = type1_font(&mut doc, 32, &widths);
-    let fm = form_xobject(&mut doc, b"q 1 0 0 1 500 0 cm 0 0 10 10 re f Q", None, None, None);
+    let fm = form_xobject(
+        &mut doc,
+        b"q 1 0 0 1 500 0 cm 0 0 10 10 re f Q",
+        None,
+        None,
+        None,
+    );
     let res = page_resources(&[(b"F1", f)], &[(b"Fm", fm)]);
     let res_id = doc.add_object(Object::Dictionary(res));
-    let iv = walk(&doc, "/Fm Do BT /F1 10 Tf 100 500 Td (A) Tj ET", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "/Fm Do BT /F1 10 Tf 100 500 Td (A) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(500.0, 510.0), (100.0, 105.0)]);
 }
 
@@ -321,7 +437,11 @@ fn Image在ctm缩放下量测() {
     let img = image_xobject(&mut doc, [2.0, 0.0, 0.0, 2.0, 100.0, 0.0]);
     let res = page_resources(&[], &[(b"Im", img)]);
     let res_id = doc.add_object(Object::Dictionary(res));
-    let iv = walk(&doc, "q 2 0 0 2 0 0 cm /Im Do Q", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "q 2 0 0 2 0 0 cm /Im Do Q",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(200.0, 204.0)]);
 }
 
@@ -329,7 +449,13 @@ fn Image在ctm缩放下量测() {
 fn 同一Form绘制两次只计一次() {
     // seen_forms 固化口径：重复 Do 不重复量测（并集不变，但区间数减半）
     let mut doc = Document::new();
-    let f = form_xobject(&mut doc, b"0 0 10 10 re f", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), None, None);
+    let f = form_xobject(
+        &mut doc,
+        b"0 0 10 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        None,
+        None,
+    );
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let iv = walk(&doc, "/Fl Do /Fl Do", Some(res_of(&doc, res_id)));
@@ -340,10 +466,20 @@ fn 同一Form绘制两次只计一次() {
 fn 同一Form不同位置第二次漏测() {
     // 已知局限固化：第二次 Do（不同 cm 位置）被 seen_forms 阻断
     let mut doc = Document::new();
-    let f = form_xobject(&mut doc, b"0 0 10 10 re f", Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]), None, None);
+    let f = form_xobject(
+        &mut doc,
+        b"0 0 10 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 500.0, 0.0]),
+        None,
+        None,
+    );
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
-    let iv = walk(&doc, "q 1 0 0 1 200 0 cm /Fl Do Q /Fl Do", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "q 1 0 0 1 200 0 cm /Fl Do Q /Fl Do",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(700.0, 710.0)]);
 }
 
@@ -427,7 +563,11 @@ fn 未知操作被忽略() {
 #[test]
 fn Do未知名称被忽略() {
     let (doc, res_id) = doc_with_font();
-    let iv = walk(&doc, "/Missing Do 0 0 10 10 re f", Some(res_of(&doc, res_id)));
+    let iv = walk(
+        &doc,
+        "/Missing Do 0 0 10 10 re f",
+        Some(res_of(&doc, res_id)),
+    );
     assert_eq!(iv, vec![(0.0, 10.0)]);
 }
 

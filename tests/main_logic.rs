@@ -1,16 +1,15 @@
 //! 自 main.rs 迁入 lib 的纯逻辑函数与重写工具函数单元测试
 #![allow(non_snake_case)]
 
-
 mod common;
 
 use common::{assert_ops, eo, page_tree};
 use lopdf::content::Operation;
-use lopdf::{dictionary, Dictionary, Document, Object, StringFormat};
+use lopdf::{Dictionary, Document, Object, StringFormat, dictionary};
 use pdf_crop_dual::{
-    add_to_real, build_crop_content, build_form_stream, build_summary, compute_cut,
-    register_form_xobject, shift_path_op, update_page_boxes, val_to_obj, PageOutcome,
-    PageOutcomeKind, Val,
+    PageOutcome, PageOutcomeKind, Val, add_to_real, build_crop_content, build_form_stream,
+    build_summary, compute_cut, register_form_xobject, shift_path_op, update_page_boxes,
+    val_to_obj,
 };
 
 // ===================== compute_cut =====================
@@ -72,7 +71,11 @@ fn outcome(page: u32, kind: PageOutcomeKind, detail: &str) -> PageOutcome {
     PageOutcome {
         page_num: page,
         kind,
-        detail: if detail.is_empty() { None } else { Some(detail.to_string()) },
+        detail: if detail.is_empty() {
+            None
+        } else {
+            Some(detail.to_string())
+        },
     }
 }
 
@@ -88,7 +91,11 @@ fn build_summary全成功无收敛() {
         "{}",
         s
     );
-    assert!(s.contains("实际裁剪宽度: 80.0 pt（指定值全部应用）"), "{}", s);
+    assert!(
+        s.contains("实际裁剪宽度: 80.0 pt（指定值全部应用）"),
+        "{}",
+        s
+    );
     // 无回退/跳过时不列明细小节
     assert!(!s.contains("以下页面回退传统方案"), "{}", s);
     assert!(!s.contains("以下页面被跳过"), "{}", s);
@@ -109,9 +116,21 @@ fn build_summary收敛提示() {
 fn build_summary列出回退与跳过及原因() {
     let outcomes = vec![
         outcome(1, PageOutcomeKind::Rewritten, ""),
-        outcome(12, PageOutcomeKind::Fallback, "XObject「Fm0」墨迹横跨移除带"),
-        outcome(30, PageOutcomeKind::Fallback, "未检测到中间空白，按页面对称处理"),
-        outcome(99, PageOutcomeKind::Skipped, "页面宽度 (100.0) 小于等于移除宽度 (116.3)"),
+        outcome(
+            12,
+            PageOutcomeKind::Fallback,
+            "XObject「Fm0」墨迹横跨移除带",
+        ),
+        outcome(
+            30,
+            PageOutcomeKind::Fallback,
+            "未检测到中间空白，按页面对称处理",
+        ),
+        outcome(
+            99,
+            PageOutcomeKind::Skipped,
+            "页面宽度 (100.0) 小于等于移除宽度 (116.3)",
+        ),
     ];
     let s = build_summary(116.3, 116.3, 100, &outcomes);
     assert!(
@@ -124,8 +143,16 @@ fn build_summary列出回退与跳过及原因() {
         "{}",
         s
     );
-    assert!(s.contains("- 第 12 页: XObject「Fm0」墨迹横跨移除带"), "{}", s);
-    assert!(s.contains("- 第 30 页: 未检测到中间空白，按页面对称处理"), "{}", s);
+    assert!(
+        s.contains("- 第 12 页: XObject「Fm0」墨迹横跨移除带"),
+        "{}",
+        s
+    );
+    assert!(
+        s.contains("- 第 30 页: 未检测到中间空白，按页面对称处理"),
+        "{}",
+        s
+    );
     assert!(s.contains("以下页面被跳过:"), "{}", s);
     assert!(
         s.contains("- 第 99 页: 页面宽度 (100.0) 小于等于移除宽度 (116.3)"),
@@ -144,11 +171,18 @@ fn build_summary列出回退与跳过及原因() {
 fn build_form_stream字典与流内容() {
     let res = Object::Dictionary(dictionary! { "Font" => dictionary! {} });
     let s = build_form_stream(0.0, 10.0, 1008.0, 661.5, &res, b"BT ET".to_vec());
-    assert_eq!(s.dict.get(b"Type").unwrap(), &Object::Name(b"XObject".to_vec()));
-    assert_eq!(s.dict.get(b"Subtype").unwrap(), &Object::Name(b"Form".to_vec()));
+    assert_eq!(
+        s.dict.get(b"Type").unwrap(),
+        &Object::Name(b"XObject".to_vec())
+    );
+    assert_eq!(
+        s.dict.get(b"Subtype").unwrap(),
+        &Object::Name(b"Form".to_vec())
+    );
     assert_eq!(s.dict.get(b"FormType").unwrap(), &Object::Integer(1));
     let bbox = s.dict.get(b"BBox").unwrap().as_array().unwrap();
-    let xs: Vec<f32> = bbox.iter().filter_map(|o| o.as_f32().ok()).collect();
+    // 整数值经 num_to_obj 写为 Integer，读取须用兼容两者的 as_float
+    let xs: Vec<f32> = bbox.iter().filter_map(|o| o.as_float().ok()).collect();
     assert_eq!(xs, vec![0.0, 10.0, 1008.0, 661.5]);
     let r = s.dict.get(b"Resources").unwrap().as_dict().unwrap();
     assert!(r.has(b"Font"));
@@ -241,7 +275,11 @@ fn register_form_xobject内联字典提取() {
 fn register_form_xobject缺失时新建() {
     let mut doc = Document::new();
     let form_id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
-    let (page_id, _) = page_tree(&mut doc, dictionary! { "Type" => "Page" }, Dictionary::new());
+    let (page_id, _) = page_tree(
+        &mut doc,
+        dictionary! { "Type" => "Page" },
+        Dictionary::new(),
+    );
     let page_dict = doc.get_object(page_id).unwrap().as_dict().unwrap().clone();
     register_form_xobject(&mut doc, &page_dict, page_id, b"FormX1", form_id);
     let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
@@ -273,11 +311,22 @@ fn update_page_boxes替换并删除多余框() {
         },
         Dictionary::new(),
     );
-    update_page_boxes(&mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0);
+    update_page_boxes(
+        &mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0,
+    );
     let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
-    assert_eq!(page.get(b"Contents").unwrap(), &Object::Reference(content_id));
+    assert_eq!(
+        page.get(b"Contents").unwrap(),
+        &Object::Reference(content_id)
+    );
     let xs = |key: &[u8]| -> Vec<f32> {
-        page.get(key).unwrap().as_array().unwrap().iter().filter_map(|o| o.as_f32().ok()).collect()
+        page.get(key)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.as_float().ok())
+            .collect()
     };
     assert_eq!(xs(b"MediaBox"), vec![0.0, 0.0, 908.0, 661.5]);
     assert_eq!(xs(b"CropBox"), vec![0.0, 0.0, 908.0, 661.5]);
@@ -295,10 +344,19 @@ fn update_page_boxes无CropBox不新增() {
         dictionary! { "Type" => "Page", "MediaBox" => vec![0.0.into(), 0.0.into(), 1008.0.into(), 661.5.into()] },
         Dictionary::new(),
     );
-    update_page_boxes(&mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0);
+    update_page_boxes(
+        &mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0,
+    );
     let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
     assert!(!page.has(b"CropBox"));
-    let xs: Vec<f32> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().filter_map(|o| o.as_f32().ok()).collect();
+    let xs: Vec<f32> = page
+        .get(b"MediaBox")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o.as_float().ok())
+        .collect();
     assert_eq!(xs, vec![0.0, 0.0, 908.0, 661.5]);
 }
 
@@ -306,8 +364,16 @@ fn update_page_boxes无CropBox不新增() {
 
 #[test]
 fn val_to_obj转换() {
+    // 非整数 → Real（From<f32> 最短可回读十进制）
     assert_eq!(val_to_obj(&Val::Num(1.5)), Object::Real(1.5));
-    assert_eq!(val_to_obj(&Val::Name(b"F1".to_vec())), Object::Name(b"F1".to_vec()));
+    // 整数值 → Integer（规范：J/j 操作数须为整数，gs 对 `1.0 J` 报警告）
+    assert_eq!(val_to_obj(&Val::Num(2.0)), Object::Integer(2));
+    assert_eq!(val_to_obj(&Val::Num(-3.0)), Object::Integer(-3));
+    assert_eq!(val_to_obj(&Val::Num(0.0)), Object::Integer(0));
+    assert_eq!(
+        val_to_obj(&Val::Name(b"F1".to_vec())),
+        Object::Name(b"F1".to_vec())
+    );
     match val_to_obj(&Val::Str(b"AB".to_vec())) {
         Object::String(s, f) => {
             assert_eq!(s, b"AB");
@@ -315,11 +381,19 @@ fn val_to_obj转换() {
         }
         other => panic!("期望 String，实际: {other:?}"),
     }
-    match val_to_obj(&Val::Arr(vec![Val::Num(1.0), Val::Str(b"x".to_vec())])) {
+    match val_to_obj(&Val::Arr(vec![
+        Val::Num(1.0),
+        Val::Num(1.5),
+        Val::Str(b"x".to_vec()),
+    ])) {
         Object::Array(items) => {
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0], Object::Real(1.0));
-            assert_eq!(items[1], Object::String(b"x".to_vec(), StringFormat::Literal));
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0], Object::Integer(1));
+            assert_eq!(items[1], Object::Real(1.5));
+            assert_eq!(
+                items[2],
+                Object::String(b"x".to_vec(), StringFormat::Literal)
+            );
         }
         other => panic!("期望 Array，实际: {other:?}"),
     }
@@ -329,54 +403,90 @@ fn val_to_obj转换() {
 fn add_to_real行为() {
     let mut op = Operation::new(
         "Tm",
-        vec![1.0.into(), 0.0.into(), 0.0.into(), 1.0.into(), 100.0.into(), 500.0.into()],
+        vec![
+            1.0.into(),
+            0.0.into(),
+            0.0.into(),
+            1.0.into(),
+            100.0.into(),
+            500.0.into(),
+        ],
     );
+    // 整数值结果规范化为 Integer（100 - 100 = 0）
     add_to_real(&mut op, 4, -100.0);
-    assert_eq!(op.operands[4], Object::Real(0.0));
+    assert_eq!(op.operands[4], Object::Integer(0));
     add_to_real(&mut op, 4, 0.0); // delta=0 不动
-    assert_eq!(op.operands[4], Object::Real(0.0));
+    assert_eq!(op.operands[4], Object::Integer(0));
+    // 非整数结果保持 Real
+    add_to_real(&mut op, 5, -0.5);
+    assert_eq!(op.operands[5], Object::Real(499.5));
+    // Integer 操作数同样可移位（val_to_obj 规范化后整数 token 为 Integer）
+    let mut op3 = Operation::new("Td", vec![Object::Integer(72), Object::Integer(0)]);
+    add_to_real(&mut op3, 0, -100.0);
+    assert_eq!(op3.operands[0], Object::Integer(-28));
+    add_to_real(&mut op3, 1, -100.5); // 整数 + 非整数 → Real
+    assert_eq!(op3.operands[1], Object::Real(-100.5));
     let mut op2 = Operation::new("Do", vec![Object::Name(b"F1".to_vec())]);
-    add_to_real(&mut op2, 0, 5.0); // 非 Real 操作数被忽略
+    add_to_real(&mut op2, 0, 5.0); // 非数值操作数被忽略
     assert_eq!(op2.operands[0], Object::Name(b"F1".to_vec()));
 }
 
 #[test]
 fn shift_path_op坐标平移() {
+    // 整数值移位结果规范化为 Integer；零分量（w.1=0）不重写操作数
     let w = (-100.0, 0.0);
     let mut m = Operation::new("m", vec![10.0.into(), 20.0.into()]);
     shift_path_op(&mut m, w);
-    assert_eq!(m.operands[0], Object::Real(-90.0));
-    assert_eq!(m.operands[1], Object::Real(20.0));
+    assert_eq!(m.operands[0], Object::Integer(-90));
+    assert_eq!(m.operands[1], Object::Real(20.0)); // y 分量为 0，保持原样
 
-    let mut re = Operation::new("re", vec![10.0.into(), 20.0.into(), 30.0.into(), 40.0.into()]);
+    let mut re = Operation::new(
+        "re",
+        vec![10.0.into(), 20.0.into(), 30.0.into(), 40.0.into()],
+    );
     shift_path_op(&mut re, w);
-    assert_eq!(re.operands[0], Object::Real(-90.0)); // x 平移
-    assert_eq!(re.operands[1], Object::Real(20.0));
+    assert_eq!(re.operands[0], Object::Integer(-90)); // x 平移
+    assert_eq!(re.operands[1], Object::Real(20.0)); // y 分量 0 不动
     assert_eq!(re.operands[2], Object::Real(30.0)); // w 不平移
     assert_eq!(re.operands[3], Object::Real(40.0));
 
     let mut c = Operation::new(
         "c",
-        vec![0.0.into(), 0.0.into(), 1.0.into(), 1.0.into(), 2.0.into(), 2.0.into()],
+        vec![
+            0.0.into(),
+            0.0.into(),
+            1.0.into(),
+            1.0.into(),
+            2.0.into(),
+            2.0.into(),
+        ],
     );
     shift_path_op(&mut c, w);
-    assert_eq!(c.operands[0], Object::Real(-100.0));
-    assert_eq!(c.operands[2], Object::Real(-99.0));
-    assert_eq!(c.operands[4], Object::Real(-98.0));
+    assert_eq!(c.operands[0], Object::Integer(-100));
+    assert_eq!(c.operands[1], Object::Real(0.0)); // y 分量 0 不动
+    assert_eq!(c.operands[2], Object::Integer(-99));
+    assert_eq!(c.operands[4], Object::Integer(-98));
 
     // y 分量非零行使：l 的 (0,1) 对 + c 的 y 索引 (1,3,5)
     let mut l = Operation::new("l", vec![5.0.into(), 5.0.into()]);
     shift_path_op(&mut l, (-3.0, 7.0));
-    assert_eq!(l.operands[0], Object::Real(2.0));
-    assert_eq!(l.operands[1], Object::Real(12.0)); // 钉住 y 分量 *v += w.1
+    assert_eq!(l.operands[0], Object::Integer(2));
+    assert_eq!(l.operands[1], Object::Integer(12)); // 钉住 y 分量参与平移
     let mut c2 = Operation::new(
         "c",
-        vec![0.0.into(), 0.0.into(), 1.0.into(), 1.0.into(), 2.0.into(), 2.0.into()],
+        vec![
+            0.0.into(),
+            0.0.into(),
+            1.0.into(),
+            1.0.into(),
+            2.0.into(),
+            2.0.into(),
+        ],
     );
     shift_path_op(&mut c2, (-3.0, 7.0));
-    assert_eq!(c2.operands[1], Object::Real(7.0));
-    assert_eq!(c2.operands[3], Object::Real(8.0));
-    assert_eq!(c2.operands[5], Object::Real(9.0));
+    assert_eq!(c2.operands[1], Object::Integer(7));
+    assert_eq!(c2.operands[3], Object::Integer(8));
+    assert_eq!(c2.operands[5], Object::Integer(9));
 
     // v/y 坐标位：仅 (0,1)(2,3) 两对平移
     let mut v = Operation::new(
@@ -384,16 +494,16 @@ fn shift_path_op坐标平移() {
         vec![10.0.into(), 20.0.into(), 30.0.into(), 40.0.into()],
     );
     shift_path_op(&mut v, (-100.0, 5.0));
-    assert_eq!(v.operands[0], Object::Real(-90.0));
-    assert_eq!(v.operands[1], Object::Real(25.0));
-    assert_eq!(v.operands[2], Object::Real(-70.0));
-    assert_eq!(v.operands[3], Object::Real(45.0));
+    assert_eq!(v.operands[0], Object::Integer(-90));
+    assert_eq!(v.operands[1], Object::Integer(25));
+    assert_eq!(v.operands[2], Object::Integer(-70));
+    assert_eq!(v.operands[3], Object::Integer(45));
     let mut y = Operation::new("y", vec![1.0.into(), 2.0.into(), 3.0.into(), 4.0.into()]);
     shift_path_op(&mut y, (-10.0, 3.0));
-    assert_eq!(y.operands[0], Object::Real(-9.0));
-    assert_eq!(y.operands[1], Object::Real(5.0));
-    assert_eq!(y.operands[2], Object::Real(-7.0));
-    assert_eq!(y.operands[3], Object::Real(7.0));
+    assert_eq!(y.operands[0], Object::Integer(-9));
+    assert_eq!(y.operands[1], Object::Integer(5));
+    assert_eq!(y.operands[2], Object::Integer(-7));
+    assert_eq!(y.operands[3], Object::Integer(7));
 
     let mut d = Operation::new("Do", vec![10.0.into()]);
     shift_path_op(&mut d, w); // 未知操作符不变

@@ -6,9 +6,11 @@ fn main() {
     let (path, page_num, max_bytes) = (
         &args[1],
         args[2].parse::<u32>().unwrap(),
-        args.get(3).map(|s| s.parse::<usize>().unwrap()).unwrap_or(3000),
+        args.get(3)
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(3000),
     );
-    let mut doc = Document::load(path).expect("load");
+    let doc = Document::load(path).expect("load");
     let pages = doc.get_pages();
     let page_id = pages[&page_num];
     let obj = doc.get_object(page_id).unwrap();

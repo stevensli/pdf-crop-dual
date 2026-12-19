@@ -2,7 +2,7 @@
 
 mod common;
 
-use pdf_crop_dual::{clip_intervals_to_bbox, x_extents, Mat};
+use pdf_crop_dual::{Mat, clip_intervals_to_bbox, x_extents};
 
 #[test]
 fn 单位矩阵保持坐标() {

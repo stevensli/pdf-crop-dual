@@ -1,14 +1,13 @@
 //! 字体宽度解析与文本 advance 单元测试
 #![allow(non_snake_case)]
 
-
 mod common;
 
 use common::{cid_font, page_resources, type0_font, type1_font};
-use lopdf::{dictionary, Document, Object};
+use lopdf::{Document, Object, dictionary};
 use pdf_crop_dual::{
-    build_font_info, glyph_width, parse_w_entry, resolve_font_id, str_advance, tj_advance,
-    FontInfo, Val,
+    FontInfo, Val, build_font_info, glyph_width, parse_w_entry, resolve_font_id, str_advance,
+    tj_advance,
 };
 use std::collections::HashMap;
 
@@ -21,8 +20,8 @@ fn w_range(first: f32, last: f32, w: f32) -> Object {
 }
 
 fn w_pair_array(first: f32, ws: &[f32]) -> Object {
-    let inner = Object::Array(ws.iter().map(|w| Object::Real(*w)).collect());
-    Object::Array(vec![Object::Real(first), inner])
+    let inner = Object::Array(ws.iter().map(|w| Object::Real(*w as f64)).collect());
+    Object::Array(vec![Object::Real(first as f64), inner])
 }
 
 #[test]
@@ -57,10 +56,7 @@ fn glyph_width_simple越界回退1em() {
 fn glyph_width_cid缺省用DW() {
     let mut widths = HashMap::new();
     widths.insert(0x0041u16, 600.0);
-    let f = FontInfo::Cid {
-        widths,
-        dw: 800.0,
-    };
+    let f = FontInfo::Cid { widths, dw: 800.0 };
     assert_eq!(glyph_width(&f, 0x0041), 600.0);
     assert_eq!(glyph_width(&f, 0x0042), 800.0);
 }
@@ -69,10 +65,7 @@ fn glyph_width_cid缺省用DW() {
 fn str_advance_cid按2字节解码() {
     let mut widths = HashMap::new();
     widths.insert(0x0041u16, 600.0);
-    let f = FontInfo::Cid {
-        widths,
-        dw: 800.0,
-    };
+    let f = FontInfo::Cid { widths, dw: 800.0 };
     assert_eq!(
         str_advance(Some(&f), b"\x00\x41\x00\x42", 10.0, 0.0, 0.0, 100.0),
         14.0
@@ -98,7 +91,11 @@ fn str_advance_Tz仅对空格生效() {
 
 #[test]
 fn tj_advance含缩进项() {
-    let items = vec![Val::Str(b"AB".to_vec()), Val::Num(-200.0), Val::Str(b"C".to_vec())];
+    let items = vec![
+        Val::Str(b"AB".to_vec()),
+        Val::Num(-200.0),
+        Val::Str(b"C".to_vec()),
+    ];
     // 20 - 2 + 10
     assert_eq!(tj_advance(None, &items, 10.0, 0.0, 0.0, 100.0), 28.0);
 }
@@ -212,11 +209,17 @@ fn resolve_font_id缓存与失败路径() {
     let f = type1_font(&mut doc, 32, &[500.0]);
     let res = page_resources(&[(b"F1", f)], &[]);
     let mut fonts = HashMap::new();
-    assert_eq!(resolve_font_id(&doc, Some(&res), b"F1", &mut fonts), Some(f));
+    assert_eq!(
+        resolve_font_id(&doc, Some(&res), b"F1", &mut fonts),
+        Some(f)
+    );
     assert_eq!(fonts.len(), 1);
     // 二次调用命中缓存，不重复解析：预置哨兵，调用后应被保留
     *fonts.get_mut(&f).unwrap() = FontInfo::Unknown;
-    assert_eq!(resolve_font_id(&doc, Some(&res), b"F1", &mut fonts), Some(f));
+    assert_eq!(
+        resolve_font_id(&doc, Some(&res), b"F1", &mut fonts),
+        Some(f)
+    );
     assert!(matches!(fonts.get(&f), Some(FontInfo::Unknown)));
     // 名称不存在
     assert_eq!(resolve_font_id(&doc, Some(&res), b"Nope", &mut fonts), None);

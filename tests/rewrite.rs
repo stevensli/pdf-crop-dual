@@ -1,12 +1,11 @@
 //! rewrite_page 格式保留式重写单元测试（分类、文本移位修正、Form/Image、回退、与 Walk 一致性）
 #![allow(non_snake_case)]
 
-
 mod common;
 
 use common::{assert_ops, eo, form_xobject, image_xobject, page_resources, type1_font};
 use lopdf::{Dictionary, Document, Object, ObjectId};
-use pdf_crop_dual::{detect_gap, rewrite_page, Walk};
+use pdf_crop_dual::{Walk, detect_gap, rewrite_page};
 
 /// 含 F1 字体：FirstChar=32，Widths 覆盖码字 32..=66
 /// （空格=500、'A'=500、'B'=1000、其余 0）→ @10pt 'A'=5pt, 'B'=10pt
@@ -32,8 +31,15 @@ fn res_of(doc: &Document, id: ObjectId) -> &Dictionary {
 fn 左侧原样右侧左移() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (AB) Tj ET 610 0 10 10 re f", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 100 500 Td (AB) Tj ET 610 0 10 10 re f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -56,14 +62,20 @@ fn 左侧原样右侧左移() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
             eo("BT", vec![]),
             ("Tf", vec![10.0], vec![], vec![b"F1".to_vec()]),
             eo("Tm", vec![1.0, 0.0, 0.0, 1.0, 550.0, 500.0]),
-            ("TJ", vec![-200.0], vec![b"A".to_vec(), b"B".to_vec()], vec![]),
+            (
+                "TJ",
+                vec![-200.0],
+                vec![b"A".to_vec(), b"B".to_vec()],
+                vec![],
+            ),
             eo("ET", vec![]),
         ],
         "TJ 右侧左移",
@@ -74,8 +86,15 @@ fn 左侧原样右侧左移() {
 fn 右侧Tm原点仅取CTM逆修正() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 650 500 Tm (AB) Tj ET", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 1 0 0 1 650 500 Tm (AB) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 发射 Tm 的 e = 650 - 100 = 550；内部状态仍按原位置校验
     assert_ops(
         &out,
@@ -97,7 +116,8 @@ fn 右侧Tm原点仅取CTM逆修正() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -115,8 +135,15 @@ fn 右侧Tm原点仅取CTM逆修正() {
 fn Td从左跨到右() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 100 500 Tm 520 0 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 1 0 0 1 100 500 Tm 520 0 Td (A) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 新位置 620（右）、前位置 100（左）：δ = -cut → 发射 520 - 100 = 420
     assert_ops(
         &out,
@@ -140,7 +167,8 @@ fn Td从左跨到右() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -159,8 +187,15 @@ fn Td从左跨到右() {
 fn Td从右跨到左() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 650 500 Tm -520 0 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 1 0 0 1 650 500 Tm -520 0 Td (A) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // Tm 发射 e=550；新位置 130（左）、前位置 650（右）：δ = +cut → 发射 -520 + 100 = -420
     assert_ops(
         &out,
@@ -181,14 +216,16 @@ fn 文本跨带回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 无字体信息：'A'+'B' = 20 → [490, 510] 跨移除带
-    assert!(rewrite_page(
-        &doc,
-        b"BT /F9 10 Tf 1 0 0 1 490 500 Tm (AB) Tj ET",
-        Some(res),
-        500.0,
-        100.0
-    )
-    .is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F9 10 Tf 1 0 0 1 490 500 Tm (AB) Tj ET",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -200,19 +237,38 @@ fn 路径边界与跨带() {
     // 横跨移除带
     assert!(rewrite_page(&doc, b"500 0 100 10 re f", Some(res), 500.0, 100.0).is_err());
     // 右侧可见区内 1pt
-    let out = rewrite_page(&doc, b"601 0 10 10 re f", Some(res), 500.0, 100.0).expect("右 1pt");
-    assert_ops(&out, &[eo("re", vec![501.0, 0.0, 10.0, 10.0]), eo("f", vec![])], "右 1pt");
+    let out = rewrite_page(&doc, b"601 0 10 10 re f", Some(res), 500.0, 100.0)
+        .expect("右 1pt")
+        .content;
+    assert_ops(
+        &out,
+        &[eo("re", vec![501.0, 0.0, 10.0, 10.0]), eo("f", vec![])],
+        "右 1pt",
+    );
     // 左侧区内 1pt
-    let out = rewrite_page(&doc, b"489 0 10 10 re f", Some(res), 500.0, 100.0).expect("左 1pt");
-    assert_ops(&out, &[eo("re", vec![489.0, 0.0, 10.0, 10.0]), eo("f", vec![])], "左 1pt");
+    let out = rewrite_page(&doc, b"489 0 10 10 re f", Some(res), 500.0, 100.0)
+        .expect("左 1pt")
+        .content;
+    assert_ops(
+        &out,
+        &[eo("re", vec![489.0, 0.0, 10.0, 10.0]), eo("f", vec![])],
+        "左 1pt",
+    );
 }
 
 #[test]
 fn 多子路径独立分类() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"100 0 10 10 re 610 0 10 10 re f", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"100 0 10 10 re 610 0 10 10 re f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -223,15 +279,31 @@ fn 多子路径独立分类() {
         "混合子路径",
     );
     // 任一子路径跨带 → 整页回退
-    assert!(rewrite_page(&doc, b"100 0 10 10 re 550 0 10 10 re f", Some(res), 500.0, 100.0).is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"100 0 10 10 re 550 0 10 10 re f",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn cm内路径按操作空间平移() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"q 1 0 0 1 620 0 cm 0 0 10 10 re f Q", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"q 1 0 0 1 620 0 cm 0 0 10 10 re f Q",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 设备空间 (620,630) 在右；shift 反解到操作空间：0 - 100 = -100
     assert_ops(
         &out,
@@ -252,7 +324,8 @@ fn cm内路径按操作空间平移() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -272,7 +345,8 @@ fn cm内路径按操作空间平移() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -290,12 +364,20 @@ fn cm内路径按操作空间平移() {
 fn Form_Do分类() {
     let mut doc = Document::new();
     let fl = form_xobject(&mut doc, b"72 0 300 10 re f", None, None, None); // 墨迹 [72,372]
-    let fr = form_xobject(&mut doc, b"72 0 300 10 re f", Some([1.0, 0.0, 0.0, 1.0, 504.0, 0.0]), None, None); // 墨迹 [576,876]
+    let fr = form_xobject(
+        &mut doc,
+        b"72 0 300 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 504.0, 0.0]),
+        None,
+        None,
+    ); // 墨迹 [576,876]
     let res = page_resources(&[], &[(b"FL", fl), (b"FR", fr)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let res = res_of(&doc, res_id);
     // band [424, 524)：FL 右缘 372 < 424 原样；FR 左缘 576 > 524 → q/cm 包裹左移
-    let out = rewrite_page(&doc, b"/FL Do /FR Do", Some(res), 424.0, 100.0).expect("可重写");
+    let out = rewrite_page(&doc, b"/FL Do /FR Do", Some(res), 424.0, 100.0)
+        .expect("可重写")
+        .content;
     assert_ops(
         &out,
         &[
@@ -327,8 +409,120 @@ fn Form无墨迹原样通过() {
     let res = page_resources(&[], &[(b"FE", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"/FE Do", Some(res), 424.0, 100.0).expect("可重写");
-    assert_ops(&out, &[("Do", vec![], vec![], vec![b"FE".to_vec()])], "空墨迹 Form");
+    let out = rewrite_page(&doc, b"/FE Do", Some(res), 424.0, 100.0)
+        .expect("可重写")
+        .content;
+    assert_ops(
+        &out,
+        &[("Do", vec![], vec![], vec![b"FE".to_vec()])],
+        "空墨迹 Form",
+    );
+}
+
+// ===================== Form 跨带下探就地重写 =====================
+
+#[test]
+fn Form跨带下探就地平移内层() {
+    let mut doc = Document::new();
+    let mut widths = vec![0.0f32; 35];
+    widths[33] = 500.0; // 'A'
+    let f = type1_font(&mut doc, 32, &widths);
+    // 内层 FI：左栏文本 [72,77] + 右侧路径 [700,710]，联合墨迹跨带 [500,600)
+    let res_fi = page_resources(&[(b"F1", f)], &[]);
+    let fi_id = form_xobject(
+        &mut doc,
+        b"BT /F1 10 Tf 72 500 Td (A) Tj ET 700 0 10 10 re f",
+        None,
+        None,
+        Some(&res_fi),
+    );
+    // 外层 FO：纯包装（q /FI Do Q），自身无墨迹变化 → 不登记就地重写
+    let res_fo = page_resources(&[], &[(b"FI", fi_id)]);
+    let fo_id = form_xobject(&mut doc, b"q /FI Do Q", None, None, Some(&res_fo));
+    let res_page = page_resources(&[], &[(b"FO", fo_id)]);
+    let res_id = doc.add_object(Object::Dictionary(res_page));
+    let res = res_of(&doc, res_id);
+
+    let outcome = rewrite_page(&doc, b"/FO Do", Some(res), 500.0, 100.0).expect("可重写");
+    // 页面级 Do 原样通过
+    assert_ops(
+        &outcome.content,
+        &[("Do", vec![], vec![], vec![b"FO".to_vec()])],
+        "页面级 Do",
+    );
+    // 仅内层 FI 登记就地重写（包装层 FO 流保持原字节）
+    assert_eq!(
+        outcome.form_updates.len(),
+        1,
+        "form_updates: {:?}",
+        outcome.form_updates
+    );
+    let (updated_id, bytes) = &outcome.form_updates[0];
+    assert_eq!(*updated_id, fi_id);
+    // 右侧路径在 Form 流内左移 cut：700→600；左侧文本原样保留
+    let s = String::from_utf8_lossy(bytes);
+    assert!(s.contains("600 0 10 10 re"), "右移字节: {s}");
+    assert!(!s.contains("700 0 10 10 re"), "原坐标残留: {s}");
+    assert!(s.contains("(A) Tj"), "左栏文本丢失: {s}");
+}
+
+#[test]
+fn 共享Form下探守卫() {
+    let mut doc = Document::new();
+    // FI 被两个外层 Form 引用（全文档引用计数 2）：就地重写会波及其他页面 → 回退
+    let fi_id = form_xobject(
+        &mut doc,
+        b"72 0 10 10 re f 700 0 10 10 re f",
+        None,
+        None,
+        None,
+    );
+    let res_fi = page_resources(&[], &[(b"FI", fi_id)]);
+    let fa = form_xobject(&mut doc, b"q /FI Do Q", None, None, Some(&res_fi));
+    let fb = form_xobject(&mut doc, b"q /FI Do Q", None, None, Some(&res_fi));
+    let res_page = page_resources(&[], &[(b"FA", fa), (b"FB", fb)]);
+    let res_id = doc.add_object(Object::Dictionary(res_page));
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/FA Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("引用"), "回退原因应提及共享引用: {err}");
+}
+
+#[test]
+fn 下探失败冒泡内部原因() {
+    let mut doc = Document::new();
+    // FI 墨迹 [450,550] 跨带 → 下探；Form 内子路径同样跨带 → 首个失败点冒泡
+    let fi_id = form_xobject(&mut doc, b"450 0 100 10 re f", None, None, None);
+    let res = page_resources(&[], &[(b"FI", fi_id)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/FI Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(
+        err.contains("子路径横跨移除带"),
+        "应冒泡 Form 内部原因: {err}"
+    );
+}
+
+#[test]
+fn Form循环引用下探守卫() {
+    let mut doc = Document::new();
+    // FA 内容引用自身：Walk 的 seen_forms 防环可量测，下探守卫拒绝循环重写
+    let fa_id = form_xobject(
+        &mut doc,
+        b"72 0 10 10 re f 700 0 10 10 re f q /FA Do Q",
+        None,
+        None,
+        None,
+    );
+    // 自引用 Resources（创建后补设）：否则 Do FA 查不到资源、走「未知 XObject」直通
+    let res_fa = page_resources(&[], &[(b"FA", fa_id)]);
+    if let Ok(Object::Stream(st)) = doc.get_object_mut(fa_id) {
+        st.dict.set("Resources", Object::Dictionary(res_fa));
+    }
+    let res = page_resources(&[], &[(b"FA", fa_id)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/FA Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("循环引用"), "回退原因应提及循环: {err}");
 }
 
 #[test]
@@ -339,7 +533,9 @@ fn Image_Do分类() {
     let res = page_resources(&[], &[(b"IL", il), (b"IR", ir)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"/IL Do /IR Do", Some(res), 424.0, 100.0).expect("可重写");
+    let out = rewrite_page(&doc, b"/IL Do /IR Do", Some(res), 424.0, 100.0)
+        .expect("可重写")
+        .content;
     assert_ops(
         &out,
         &[
@@ -364,7 +560,8 @@ fn cm定位右侧文本块合成Tm() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     // 块内无 Tm/Td：合成 Tm 携带移位（e = 0 + (-cut) = -100，cm 坐标系）
     assert_ops(
         &out,
@@ -393,7 +590,8 @@ fn cm定位左侧文本块不合成Tm() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -420,7 +618,8 @@ fn T星号分解为Td() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -451,7 +650,8 @@ fn 单引号分解为Td加Tj() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -481,7 +681,8 @@ fn 双引号重发TwTc且首行移承载移位() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     // 块首行移无前序 Tm：δ = -cut - 0 → Td(-100, 0) 承载移位
     assert_ops(
         &out,
@@ -505,8 +706,15 @@ fn 双引号重发TwTc且首行移承载移位() {
 fn 块内颜色状态操作原样保留() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 0.5 0.5 1 rg 100 500 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 0.5 0.5 1 rg 100 500 Td (A) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -533,7 +741,8 @@ fn 块外颜色操作原样通过() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -550,6 +759,71 @@ fn 块外颜色操作原样通过() {
 }
 
 #[test]
+fn 整数数值操作数保持整数形式() {
+    let (doc, res_id) = doc_with_font();
+    let res = res_of(&doc, res_id);
+    // PDF 规范要求 J/j（线帽/线连接）操作数为整数，gs 对 `1.0 J` 报
+    // 「found real number when expecting int」并自行修复；重写后整数值必须
+    // 以整数形式（Object::Integer）写出（val_to_obj/num_to_obj 规范化）
+    let out = rewrite_page(
+        &doc,
+        b"1 J 0 j 0.25 w 610 0 10 10 re f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
+    // J/j 直通：整数操作数
+    assert_eq!(out.operations[0].operator, "J");
+    assert_eq!(out.operations[0].operands, vec![Object::Integer(1)]);
+    assert_eq!(out.operations[1].operator, "j");
+    assert_eq!(out.operations[1].operands, vec![Object::Integer(0)]);
+    // w 的非整数操作数保持 Real
+    assert_eq!(out.operations[2].operator, "w");
+    assert_eq!(out.operations[2].operands, vec![Object::Real(0.25)]);
+    // 右侧 re 左移 100：移位结果整数值仍为 Integer（y 分量零移位不动）
+    assert_eq!(out.operations[3].operator, "re");
+    assert_eq!(
+        out.operations[3].operands,
+        vec![
+            Object::Integer(510),
+            Object::Integer(0),
+            Object::Integer(10),
+            Object::Integer(10)
+        ]
+    );
+
+    // 右侧 Form 包裹的合成 cm 矩阵（1 0 0 1 -cut 0）同为整数形式
+    let mut doc2 = Document::new();
+    let fr = form_xobject(
+        &mut doc2,
+        b"72 0 300 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 504.0, 0.0]),
+        None,
+        None,
+    );
+    let res2 = page_resources(&[], &[(b"FR", fr)]);
+    let res2_id = doc2.add_object(Object::Dictionary(res2));
+    let res2 = res_of(&doc2, res2_id);
+    let out2 = rewrite_page(&doc2, b"/FR Do", Some(res2), 424.0, 100.0)
+        .expect("可重写")
+        .content;
+    assert_eq!(out2.operations[1].operator, "cm");
+    assert_eq!(
+        out2.operations[1].operands,
+        vec![
+            Object::Integer(1),
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(1),
+            Object::Integer(-100),
+            Object::Integer(0)
+        ]
+    );
+}
+
+#[test]
 fn 不支持语法回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
@@ -558,29 +832,78 @@ fn 不支持语法回退() {
     // 内联图像
     assert!(rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0).is_err());
     // BT 未闭合
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj", Some(res), 500.0, 100.0).is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F1 10 Tf 100 500 Td (A) Tj",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
     // 文本块内 q/Q
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj q Q ET", Some(res), 500.0, 100.0).is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F1 10 Tf 100 500 Td (A) Tj q Q ET",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
     // 文本块内路径操作
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj 0 0 1 1 re ET", Some(res), 500.0, 100.0).is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F1 10 Tf 100 500 Td (A) Tj 0 0 1 1 re ET",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
     // 退化矩阵（det=0）下的右侧内容
-    assert!(rewrite_page(&doc, b"q 0 0 0 0 610 0 cm 0 0 10 10 re f Q", Some(res), 500.0, 100.0).is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"q 0 0 0 0 610 0 cm 0 0 10 10 re f Q",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn Do未知XObject原样通过() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"/FMiss Do", Some(res), 500.0, 100.0).expect("可重写");
-    assert_ops(&out, &[("Do", vec![], vec![], vec![b"FMiss".to_vec()])], "未知 XObject");
+    let out = rewrite_page(&doc, b"/FMiss Do", Some(res), 500.0, 100.0)
+        .expect("可重写")
+        .content;
+    assert_ops(
+        &out,
+        &[("Do", vec![], vec![], vec![b"FMiss".to_vec()])],
+        "未知 XObject",
+    );
 }
 
 #[test]
 fn Td同侧不变() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 650 500 Tm 10 0 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 1 0 0 1 650 500 Tm 10 0 Td (A) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 新位置 660（右）、前位置 650（右）→ delta=0，Td 操作数不变
     assert_ops(
         &out,
@@ -602,7 +925,8 @@ fn Td同侧不变() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -622,8 +946,16 @@ fn Td落带内回退() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 新位置 100+400=500 == band_left，不满足严格不等式 → None
-    assert!(rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 100 500 Tm 400 0 Td (A) Tj ET", Some(res), 500.0, 100.0)
-        .is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F1 10 Tf 1 0 0 1 100 500 Tm 400 0 Td (A) Tj ET",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -631,8 +963,15 @@ fn 文本左缘hi严格小于band_left() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 'A'=5pt → [490,495]，hi < 500 → 左侧原样
-    let out = rewrite_page(&doc, b"BT /F1 10 Tf 1 0 0 1 490 500 Tm (A) Tj ET", Some(res), 500.0, 100.0)
-        .expect("左临界通过");
+    let out = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 1 0 0 1 490 500 Tm (A) Tj ET",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("左临界通过")
+    .content;
     assert_ops(
         &out,
         &[
@@ -645,16 +984,31 @@ fn 文本左缘hi严格小于band_left() {
         "左临界",
     );
     // 无字体信息：'AB' = 2em = 20pt → [480,500]，hi == band_left → 严格不等式不满足 → None
-    assert!(rewrite_page(&doc, b"BT /F9 10 Tf 1 0 0 1 480 500 Tm (AB) Tj ET", Some(res), 500.0, 100.0)
-        .is_err());
+    assert!(
+        rewrite_page(
+            &doc,
+            b"BT /F9 10 Tf 1 0 0 1 480 500 Tm (AB) Tj ET",
+            Some(res),
+            500.0,
+            100.0
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn h闭合不增点() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"610 300 m 620 300 l 620 310 l h f", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"610 300 m 620 300 l 620 310 l h f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -672,8 +1026,15 @@ fn h闭合不增点() {
 fn Wn裁剪子路径同样分类() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"100 0 10 10 re W n 610 0 10 10 re W n", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"100 0 10 10 re W n 610 0 10 10 re W n",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -699,7 +1060,8 @@ fn ET必发且块后路径完整() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -727,7 +1089,8 @@ fn 块外文本操作原样通过() {
         500.0,
         100.0,
     )
-    .expect("可重写");
+    .expect("可重写")
+    .content;
     assert_ops(
         &out,
         &[
@@ -759,8 +1122,15 @@ fn sh与BDC回退() {
 fn ctm缩放下右路径操作空间偏移() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"q 2 0 0 2 0 0 cm 310 150 10 10 re f Q", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"q 2 0 0 2 0 0 cm 310 150 10 10 re f Q",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 设备空间 (620,640) 在右；shift_vec = (-cut·d/det, cut·b/det) = (-100·2/4, 0) = (-50, 0)
     assert_ops(
         &out,
@@ -779,8 +1149,15 @@ fn ctm缩放下右路径操作空间偏移() {
 fn m前构造操作进preamble原样补发() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"610 300 l 610 300 m 620 300 l f", Some(res), 500.0, 100.0)
-        .expect("可重写");
+    let out = rewrite_page(
+        &doc,
+        b"610 300 l 610 300 m 620 300 l f",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .expect("可重写")
+    .content;
     // 首个 m 之前的 l（无活动子路径）进 preamble，终结操作前原样补发；m 后子路径分类移位
     assert_ops(
         &out,
@@ -798,7 +1175,13 @@ fn m前构造操作进preamble原样补发() {
 fn 重写输出与Walk口径一致() {
     let mut doc = Document::new();
     let fl = form_xobject(&mut doc, b"72 0 300 10 re f", None, None, None);
-    let fr = form_xobject(&mut doc, b"72 0 300 10 re f", Some([1.0, 0.0, 0.0, 1.0, 504.0, 0.0]), None, None);
+    let fr = form_xobject(
+        &mut doc,
+        b"72 0 300 10 re f",
+        Some([1.0, 0.0, 0.0, 1.0, 504.0, 0.0]),
+        None,
+        None,
+    );
     let mut widths = vec![0.0f32; 35];
     widths[0] = 500.0;
     widths[33] = 500.0;
@@ -816,7 +1199,9 @@ fn 重写输出与Walk口径一致() {
     let cut = 100.0;
     let band_left = (l + r) / 2.0 - cut / 2.0;
 
-    let out = rewrite_page(&doc, content, Some(res), band_left, cut).expect("可重写");
+    let out = rewrite_page(&doc, content, Some(res), band_left, cut)
+        .expect("可重写")
+        .content;
 
     // 第二遍：输出内容的区间集合 == 左区间 ∪ (右区间 - cut)
     let bytes = out.encode().expect("编码");
@@ -840,12 +1225,17 @@ fn 回退时返回原因() {
     let e = rewrite_page(&doc, b"600 0 10 10 re f", Some(res), 500.0, 100.0).unwrap_err();
     assert!(e.contains("子路径横跨移除带"), "{}", e);
     // 内联图像
-    let e = rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0)
-        .unwrap_err();
+    let e = rewrite_page(&doc, b"BI /Length 2 ID\nxx EI", Some(res), 500.0, 100.0).unwrap_err();
     assert!(e.contains("内联图像"), "{}", e);
     // BT 未闭合
-    let e = rewrite_page(&doc, b"BT /F1 10 Tf 100 500 Td (A) Tj", Some(res), 500.0, 100.0)
-        .unwrap_err();
+    let e = rewrite_page(
+        &doc,
+        b"BT /F1 10 Tf 100 500 Td (A) Tj",
+        Some(res),
+        500.0,
+        100.0,
+    )
+    .unwrap_err();
     assert!(e.contains("BT 未闭合"), "{}", e);
     // 文本块内不支持的操作
     let e = rewrite_page(

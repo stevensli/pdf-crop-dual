@@ -3,7 +3,7 @@
 //! 本目录（common/）不会被 cargo 当作独立测试目标，仅作为各测试文件的子模块。
 
 use lopdf::content::Content;
-use lopdf::{dictionary, Document, Dictionary, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +13,7 @@ static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// 本进程唯一的临时文件路径
 pub fn tmp_file(name: &str) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir()
-        .join(format!("pdf-crop-dual-test-{}-{}", std::process::id(), n));
+    let dir = std::env::temp_dir().join(format!("pdf-crop-dual-test-{}-{}", std::process::id(), n));
     std::fs::create_dir_all(&dir).expect("创建临时目录失败");
     dir.join(name)
 }
@@ -22,7 +21,10 @@ pub fn tmp_file(name: &str) -> PathBuf {
 /// 运行二进制；返回 (退出码, stdout, stderr)
 pub fn run_tool(args: &[&str]) -> (i32, String, String) {
     let bin = env!("CARGO_BIN_EXE_pdf-crop-dual");
-    let o = Command::new(bin).args(args).output().expect("启动二进制失败");
+    let o = Command::new(bin)
+        .args(args)
+        .output()
+        .expect("启动二进制失败");
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -39,7 +41,7 @@ pub fn type1_font(doc: &mut Document, first_char: i64, widths: &[f32]) -> Object
         "Subtype" => "Type1",
         "BaseFont" => "TestFont",
         "FirstChar" => first_char,
-        "Widths" => widths.iter().map(|w| Object::Real(*w)).collect::<Vec<_>>(),
+        "Widths" => widths.iter().map(|w| Object::Real(*w as f64)).collect::<Vec<_>>(),
     };
     doc.add_object(Object::Dictionary(dict))
 }
@@ -82,10 +84,16 @@ pub fn form_xobject(
         "FormType" => 1,
     };
     if let Some(m) = matrix {
-        d.set("Matrix", Object::Array(m.iter().map(|v| Object::Real(*v)).collect()));
+        d.set(
+            "Matrix",
+            Object::Array(m.iter().map(|v| Object::Real(*v as f64)).collect()),
+        );
     }
     if let Some(b) = bbox {
-        d.set("BBox", Object::Array(b.iter().map(|v| Object::Real(*v)).collect()));
+        d.set(
+            "BBox",
+            Object::Array(b.iter().map(|v| Object::Real(*v as f64)).collect()),
+        );
     }
     if let Some(r) = resources {
         d.set("Resources", Object::Dictionary(r.clone()));
@@ -98,16 +106,13 @@ pub fn image_xobject(doc: &mut Document, matrix: [f32; 6]) -> ObjectId {
     let d = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
-        "Matrix" => matrix.iter().map(|v| Object::Real(*v)).collect::<Vec<_>>(),
+        "Matrix" => matrix.iter().map(|v| Object::Real(*v as f64)).collect::<Vec<_>>(),
     };
     doc.add_object(Object::Dictionary(d))
 }
 
 /// 构建页面级 Resources（字体/XObject 条目均为间接引用）
-pub fn page_resources(
-    fonts: &[(&[u8], ObjectId)],
-    xobjects: &[(&[u8], ObjectId)],
-) -> Dictionary {
+pub fn page_resources(fonts: &[(&[u8], ObjectId)], xobjects: &[(&[u8], ObjectId)]) -> Dictionary {
     let mut res = Dictionary::new();
     if !fonts.is_empty() {
         let mut f = Dictionary::new();
@@ -127,7 +132,11 @@ pub fn page_resources(
 }
 
 /// 构造「Pages 父节点 + 单页」结构，返回 (page_id, parent_id)
-pub fn page_tree(doc: &mut Document, page_dict: Dictionary, mut parent_extra: Dictionary) -> (ObjectId, ObjectId) {
+pub fn page_tree(
+    doc: &mut Document,
+    page_dict: Dictionary,
+    mut parent_extra: Dictionary,
+) -> (ObjectId, ObjectId) {
     let page_id = doc.add_object(Object::Dictionary(page_dict));
     parent_extra.set("Type", "Pages");
     parent_extra.set("Kids", vec![Object::Reference(page_id)]);
@@ -215,7 +224,9 @@ pub fn render_txt_page(pdf: &Path, page: u32) -> String {
 
 /// 文本层码点数：过滤 [ \t\r\n\x00-\x1f]（即 U+00..=U+20）后数 UTF-8 码点
 pub fn count_text_codepoints(s: &str) -> usize {
-    s.chars().filter(|c| !matches!(*c as u32, 0x00..=0x20)).count()
+    s.chars()
+        .filter(|c| !matches!(*c as u32, 0x00..=0x20))
+        .count()
 }
 
 // ===================== PGM =====================
@@ -297,11 +308,7 @@ impl Pgm {
                 }
             }
         }
-        if min > max {
-            None
-        } else {
-            Some((min, max))
-        }
+        if min > max { None } else { Some((min, max)) }
     }
 
     /// 手工裁剪：左段前 left_cols 列原样保留，其后整体取原始第 (left_cols + cut) 列起左移 cut 列。
@@ -346,7 +353,8 @@ pub fn view_ops(content: &Content) -> Vec<OpView> {
             let mut names = Vec::new();
             let mut collect = |v: &Object| {
                 match v {
-                    Object::Real(f) => nums.push(*f),
+                    // lopdf 0.48 起 Real 为 f64；OpView.nums 统一收窄为 f32（断言容差 1e-3）
+                    Object::Real(f) => nums.push(*f as f32),
                     Object::Integer(i) => nums.push(*i as f32),
                     Object::String(s, _) => strs.push(s.clone()),
                     Object::Name(n) => names.push(n.clone()),
@@ -386,7 +394,11 @@ pub fn assert_ops(actual: &Content, expected: &[ExpOp], ctx: &str) {
     assert_eq!(a.len(), expected.len(), "{ctx}: 操作数量不一致");
     for (i, (av, (eop, enums, estrs, enames))) in a.iter().zip(expected.iter()).enumerate() {
         assert_eq!(&av.op, eop, "{ctx}: 第 {i} 个操作符不一致");
-        assert_eq!(av.nums.len(), enums.len(), "{ctx}: 操作 #{i} {eop} 数值操作数数量");
+        assert_eq!(
+            av.nums.len(),
+            enums.len(),
+            "{ctx}: 操作 #{i} {eop} 数值操作数数量"
+        );
         for (j, (x, y)) in av.nums.iter().zip(enums.iter()).enumerate() {
             assert!(
                 (x - y).abs() < 1e-3,
