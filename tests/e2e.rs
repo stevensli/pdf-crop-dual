@@ -530,11 +530,12 @@ fn e2e_确定性_同输入两次运行输出逐字节一致() {
 }
 
 /// 扫描阶段剔除的页（页对象缺失等）不再只留一行 stderr：须合成 Skipped 条目
-/// 进入总结跳过清单，且「总页数」等于「重写+回退+跳过」之和
+/// 进入总结跳过清单，且「总页数」等于「重写+回退+跳过」之和；
+/// 回退原因须区分空白页（无墨迹）与有内容但无清晰空白的页
 #[test]
 fn e2e_扫描剔除页进入总结跳过清单() {
     let mut doc = Document::new();
-    // 第 1 页：有效空白页（无墨迹 → 未检测到空白 → 回退对称处理）
+    // 第 1 页：有效空白页（无墨迹 → 空白页措辞 → 页宽对称调整）
     let res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
     let content_id = doc.add_object(Object::Stream(Stream::new(dictionary! {}, b"".to_vec())));
     let p1 = doc.add_object(Object::Dictionary(dictionary! {
@@ -550,10 +551,31 @@ fn e2e_扫描剔除页进入总结跳过清单() {
     }));
     // 第 2 页：悬挂引用（对象缺失）——PageTreeIter 保留其槽位作 stand-in 页，
     // 扫描时获取页对象失败 → 剔除
+    // 第 3 页：墨迹跨中线的有内容页（整页矩形 → 无清晰空白 → 旧措辞）
+    let res3_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+    let content3_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {},
+        b"0 0 1008 661 re f".to_vec(),
+    )));
+    let p3 = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Page",
+        "MediaBox" => vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(1008),
+            Object::Integer(661),
+        ],
+        "Resources" => Object::Reference(res3_id),
+        "Contents" => Object::Reference(content3_id),
+    }));
     let pages_id = doc.add_object(Object::Dictionary(dictionary! {
         "Type" => "Pages",
-        "Kids" => vec![Object::Reference(p1), Object::Reference((9999, 0))],
-        "Count" => 2,
+        "Kids" => vec![
+            Object::Reference(p1),
+            Object::Reference((9999, 0)),
+            Object::Reference(p3),
+        ],
+        "Count" => 3,
     }));
     let catalog_id = doc.add_object(Object::Dictionary(dictionary! {
         "Type" => "Catalog",
@@ -566,9 +588,9 @@ fn e2e_扫描剔除页进入总结跳过清单() {
     let out = tmp_file("broken-page-out.pdf");
     let (code, stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "50"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    // 总结计数必须对账：总页数 2 = 重写 0 + 回退 1 + 跳过 1
-    assert!(stdout.contains("总页数: 2"), "stdout: {stdout}");
-    assert!(stdout.contains("回退传统方案: 1"), "stdout: {stdout}");
+    // 总结计数必须对账：总页数 3 = 重写 0 + 回退 2 + 跳过 1
+    assert!(stdout.contains("总页数: 3"), "stdout: {stdout}");
+    assert!(stdout.contains("回退传统方案: 2"), "stdout: {stdout}");
     assert!(stdout.contains("跳过: 1"), "stdout: {stdout}");
     // 被剔除页须在总结中逐页列出原因（而非只有滚动过的 stderr 一行）
     assert!(
@@ -578,5 +600,14 @@ fn e2e_扫描剔除页进入总结跳过清单() {
     assert!(
         stdout.contains("获取页面对象失败"),
         "跳过原因应具体: {stdout}"
+    );
+    // 空白页与「有内容但无清晰空白」的回退原因须分别措辞
+    assert!(
+        stdout.contains("- 第 1 页: 空白页（无墨迹）"),
+        "空白页应单独措辞: {stdout}"
+    );
+    assert!(
+        stdout.contains("- 第 3 页: 未检测到中间空白，按页面对称处理"),
+        "有内容无空白页应保持旧措辞: {stdout}"
     );
 }

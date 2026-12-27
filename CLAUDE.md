@@ -29,7 +29,7 @@ cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + ho
 ```
 
 - 单元测试：`geometry.rs`（矩阵/裁剪）、`lexer.rs`（词法器）、`fonts.rs`（字体宽度与 advance、CID `/W` 扁平数组状态机解析）、`object_access.rs`（MediaBox/Resources 解析）、`detect_gap.rs`（空白判定）、`walk.rs`（Walk 墨迹区间口径、纯空格显示不计墨迹）、`rewrite.rs`（重写器分类/移位/回退及回退原因、Form 跨带下探就地重写与守卫、跨页共享 Resources 下探守卫、下探子重写器继承调用方 Resources、BMC 回退、整数操作数形式）、`main_logic.rs`（收敛算法/总结文本/传统方案内容流/页面框/数值规范化）
-- 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等、homlp 下探页 12/169 验证（回退清单不含两页 + 第 169 页打印下探信息 + 像素/文本层全等）、并行确定性（同输入两次运行输出逐字节一致）、扫描剔除页进入总结跳过清单（计数对账：总页数 = 重写 + 回退 + 跳过）；gs 或 homlp.pdf 缺失时对应项自动跳过
+- 集成测试 `e2e.rs`：CLI 参数与收敛行为、输出页框、格式保留结构（gap 页不新增 XObject、回退页 2 个 Do + 裁剪在 cm 之前）、gs 文本层 1×/2×、gs 像素级「输出 == 原始页手工裁剪」全等、homlp 下探页 12/169 验证（回退清单不含两页 + 第 169 页打印下探信息 + 像素/文本层全等）、并行确定性（同输入两次运行输出逐字节一致）、扫描剔除页进入总结跳过清单（计数对账：总页数 = 重写 + 回退 + 跳过）、空白页与无空白内容页的回退原因分别措辞；gs 或 homlp.pdf 缺失时对应项自动跳过
 - 手工验证（调试用）：`gs -dNOPAUSE -dBATCH -sDEVICE=pgmraw -r72 -sOutputFile=/tmp/x-%d.pgm <file.pdf>`（72dpi 使 1px=1pt；PGM P5 头含 # 注释行需逐 token 跳过）；文本层用 `-sDEVICE=txtwrite`，过滤 `[ \t\r\n\x00-\x1f]` 后数码点。系统只有 gs，没有 pdftoppm
 - 页面结构调试工具见 `examples/README.md`
 
@@ -74,7 +74,7 @@ cargo test -- --ignored     # 追加 e2e 像素深检：test.pdf 全 74 页 + ho
 
 两条路径共用 `update_page_boxes`（均在串行写回阶段调用）：更新页面 `Contents`/`MediaBox`/`CropBox`（新宽 `x2-cut`），删除 `TrimBox`/`BleedBox`/`ArtBox`，最后 `doc.compress()` + `save`。移除带位置（`removal_band`，规划与回退构建共用同一口径）：检测到空白时居中于检测到的空白带；未检测到时退回页面对称（以页面中心为心）。
 
-**处理总结**：`apply_page` 每页产出 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因），main 收集后在「完成」消息后打印 `build_summary` 文本：总页数/各类计数、实际裁剪宽度（指定值超过实际最窄空白时注明收敛）、回退页与跳过页逐页列出原因（未检测到空白的回退页原因为「未检测到中间空白，按页面对称处理」）。下探重写的页在逐页日志中额外打印「第 N 页：内层 Form 下探重写（M 个 Form 流就地平移）」，便于核对 `form_updates` 写回。
+**处理总结**：`apply_page` 每页产出 `PageOutcome`（`Rewritten`/`Fallback`/`Skipped` + 原因），main 收集后在「完成」消息后打印 `build_summary` 文本：总页数/各类计数、实际裁剪宽度（指定值超过实际最窄空白时注明收敛）、回退页与跳过页逐页列出原因（未检测到空白的回退页原因为「未检测到中间空白，按页面对称处理」；**整页无墨迹的空白页**单独措辞「空白页（无墨迹），页宽随全书对齐」——机制仍是页面对称移除带，仅措辞不与「有内容但未检测到清晰空白」的内容页混淆，`PagePlan.blank` 由 `scan_page` 按 Walk 墨迹区间为空判定）。下探重写的页在逐页日志中额外打印「第 N 页：内层 Form 下探重写（M 个 Form 流就地平移）」，便于核对 `form_updates` 写回。
 
 ## 关键不变量（历史 bug 根因，改动时务必保持）
 

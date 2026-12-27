@@ -140,6 +140,9 @@ struct PagePlan {
     x2: f32,
     y2: f32,
     gap: Option<(f32, f32)>,
+    /// 空白页：Walk 无任何墨迹区间（内容不可解析的页也会落入此处，
+    /// 但只影响日志/总结措辞——回退机制与普通页完全相同）
+    blank: bool,
 }
 
 /// 移除带 [band_left, band_right]：检测到空白时在其内居中，否则退回页面对称；
@@ -216,11 +219,13 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
     };
     let (x1, y1, x2, y2) = (mediabox[0], mediabox[1], mediabox[2], mediabox[3]);
 
-    let gap = match page_resources_dict(doc, page_dict, page_id) {
+    let (gap, blank) = match page_resources_dict(doc, page_dict, page_id) {
         Some(res) => {
             let content = doc.get_page_content(page_id);
             let mut walker = Walk::new(doc);
             walker.walk(&content, Some(res), 0);
+            // 空白页（无任何墨迹）单独措辞，不与「有内容但未检测到清晰空白」混淆
+            let blank = walker.intervals.is_empty();
             let g = detect_gap(&walker.intervals, x1, x2);
             match g {
                 Some((l, r)) => logs.push(LogLine::Out(format!(
@@ -231,13 +236,18 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
                     r - l
                 ))),
                 None => logs.push(LogLine::Out(format!(
-                    "第 {} 页：未检测到明显空白，按页面对称处理",
-                    page_num
+                    "第 {} 页：{}",
+                    page_num,
+                    if blank {
+                        "空白页（无墨迹），页宽随全书对齐"
+                    } else {
+                        "未检测到明显空白，按页面对称处理"
+                    }
                 ))),
             }
-            g
+            (g, blank)
         }
-        None => None,
+        None => (None, false),
     };
 
     ScanResult {
@@ -250,6 +260,7 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
             x2,
             y2,
             gap,
+            blank,
         }),
         skip_reason: None,
         logs,
@@ -413,6 +424,12 @@ fn plan_page(
             }
         }
     } else {
+        // 无空白回退：空白页（Walk 无墨迹）单独措辞，机制仍是页面对称移除带
+        let reason = if plan.blank {
+            "空白页（无墨迹），页宽随全书对齐"
+        } else {
+            "未检测到中间空白，按页面对称处理"
+        };
         PlanResult {
             plan: *plan,
             logs,
@@ -423,7 +440,7 @@ fn plan_page(
                 &resources,
                 original_content,
                 page_dict,
-                "未检测到中间空白，按页面对称处理".to_string(),
+                reason.to_string(),
             ),
         }
     }
