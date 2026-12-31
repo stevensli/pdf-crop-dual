@@ -102,8 +102,8 @@ fn run() -> Result<()> {
 fn parse_args() -> Result<(String, String, f32)> {
     let args: Vec<String> = env::args().collect();
     if args.len() != 4 {
-        eprintln!("用法: {} <输入.pdf> <输出.pdf> <中间空白宽度>", args[0]);
-        eprintln!("  中间空白宽度: 要裁剪掉的中间空白区域的宽度（PDF 点单位，如 80）");
+        eprintln!("用法: {} <输入.pdf> <输出.pdf> <要裁剪掉的空白宽度>", args[0]);
+        eprintln!("  要裁剪掉的空白宽度: 要移除的空白带宽度（PDF 点单位，如 80）");
         eprintln!("  程序会自动检测每页真实空白的位置；指定宽度超过实际空白时自动收敛为实际值");
         eprintln!("  示例: {} input-dual.pdf output.pdf 80", args[0]);
         std::process::exit(1);
