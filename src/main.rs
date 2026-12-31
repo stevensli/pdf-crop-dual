@@ -5,10 +5,10 @@ use std::env;
 use std::sync::{Arc, OnceLock};
 
 use pdf_crop_dual::{
-    DescendGuard, PageOutcome, PageOutcomeKind, SharedFonts, Walk, build_crop_content,
-    build_form_stream, build_summary, compute_cut, detect_gap, get_mediabox, get_page_box,
-    get_resources, page_content_decoded, page_resources_dict, parse_gap_width,
-    register_form_xobject, rewrite_page_with_shared, update_page_boxes,
+    DescendGuard, PageOutcome, PageOutcomeKind, SharedFonts, Walk, blocked_rotate_angle,
+    build_crop_content, build_form_stream, build_summary, compute_cut, detect_gap, get_mediabox,
+    get_page_box, get_resources, page_content_decoded, page_resources_dict, parse_gap_width,
+    prune_unreferenced, register_form_xobject, rewrite_page_with_shared, update_page_boxes,
 };
 
 fn main() {
@@ -79,6 +79,9 @@ fn run() -> Result<()> {
     // 扫描阶段被剔除的页（plan=None）在此合成 Skipped 条目，保证总结的「总页数」
     // 等于「重写+回退+跳过」之和、被剔除页在总结中可查
     let mut outcomes: Vec<PageOutcome> = Vec::with_capacity(scans.len());
+    // 被新内容流替换的旧页面内容流 ID：写回全部页面后统一清理引用计数为 0
+    // 的孤儿（见 prune_unreferenced），避免输出比输入多出整套旧内容流
+    let mut replaced_contents: Vec<ObjectId> = Vec::new();
     for (scan, pr) in scans.into_iter().zip(plan_results) {
         let Some(pr) = pr else {
             outcomes.push(PageOutcome {
@@ -90,8 +93,11 @@ fn run() -> Result<()> {
         };
         emit_logs(&pr.logs);
         let work = pr.work?;
-        outcomes.push(apply_page(&mut doc, &pr.plan, work, cut));
+        let (outcome, old_ids) = apply_page(&mut doc, &pr.plan, work, cut);
+        outcomes.push(outcome);
+        replaced_contents.extend(old_ids);
     }
+    prune_unreferenced(&mut doc, &replaced_contents);
 
     // 压缩并经临时文件原子保存：直接覆盖输出路径时中途失败会丢失原文件
     // （输入=输出时尤甚）；先写同目录临时文件再 rename，失败时清理临时文件
@@ -236,6 +242,23 @@ fn scan_page(
         }
     };
     let (x1, y1, x2, y2) = (mediabox[0], mediabox[1], mediabox[2], mediabox[3]);
+
+    // 旋转页禁止水平裁剪：90/270 度时用户空间的水平平移会变成视觉上的
+    // 竖直平移，裁剪会破坏版面（0/180 度几何上安全，照常处理）
+    if let Some(angle) = blocked_rotate_angle(doc, page_dict, page_id) {
+        let reason = if angle.is_finite() {
+            format!("页面带 /Rotate {angle:.0} 度旋转（水平平移会变成视觉竖直平移），跳过处理")
+        } else {
+            "/Rotate 条目非数字（无法证明页面未旋转），跳过处理".to_string()
+        };
+        logs.push(LogLine::Err(format!("跳过第 {} 页：{}", page_num, reason)));
+        return ScanResult {
+            page_num,
+            plan: None,
+            skip_reason: Some(reason),
+            logs,
+        };
+    }
 
     let (gap, blank) = match page_resources_dict(doc, page_dict, page_id) {
         Some(res) => {
@@ -539,8 +562,14 @@ fn build_fallback_work(
 
 /// 第二遍阶段二：单页写回（必须按页序串行执行，见 run() 中注释）。
 /// 内容流字节与回退 Form 已在并行阶段构建/编码完毕，此处只做文档变更：
-/// form_updates 就地重写、add_object 登记新流、update_page_boxes 更新页框
-fn apply_page(doc: &mut Document, plan: &PagePlan, work: PageWork, cut: f32) -> PageOutcome {
+/// form_updates 就地重写、add_object 登记新流、update_page_boxes 更新页框。
+/// 返回 `(结果, 被替换的旧内容流 ID)`：旧流待全部页面写回后统一清理孤儿
+fn apply_page(
+    doc: &mut Document,
+    plan: &PagePlan,
+    work: PageWork,
+    cut: f32,
+) -> (PageOutcome, Vec<ObjectId>) {
     let PagePlan {
         page_num,
         page_id,
@@ -551,11 +580,14 @@ fn apply_page(doc: &mut Document, plan: &PagePlan, work: PageWork, cut: f32) -> 
         ..
     } = *plan;
     match work {
-        PageWork::Skipped { detail } => PageOutcome {
-            page_num,
-            kind: PageOutcomeKind::Skipped,
-            detail: Some(detail),
-        },
+        PageWork::Skipped { detail } => (
+            PageOutcome {
+                page_num,
+                kind: PageOutcomeKind::Skipped,
+                detail: Some(detail),
+            },
+            Vec::new(),
+        ),
         PageWork::Rewritten {
             encoded,
             form_updates,
@@ -580,13 +612,17 @@ fn apply_page(doc: &mut Document, plan: &PagePlan, work: PageWork, cut: f32) -> 
                     ),
                 }
             }
+            let old_ids = doc.get_page_contents(page_id);
             let new_content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
             update_page_boxes(doc, page_id, new_content_id, x1, y1, x2, y2, cut);
-            PageOutcome {
-                page_num,
-                kind: PageOutcomeKind::Rewritten,
-                detail: None,
-            }
+            (
+                PageOutcome {
+                    page_num,
+                    kind: PageOutcomeKind::Rewritten,
+                    detail: None,
+                },
+                old_ids,
+            )
         }
         PageWork::Fallback {
             reason,
@@ -598,13 +634,17 @@ fn apply_page(doc: &mut Document, plan: &PagePlan, work: PageWork, cut: f32) -> 
             let form_name_bytes = format!("FormX{}", page_num).into_bytes();
             let form_id = doc.add_object(form_stream);
             register_form_xobject(doc, &page_dict, page_id, &form_name_bytes, form_id);
+            let old_ids = doc.get_page_contents(page_id);
             let new_content_id = doc.add_object(Stream::new(dictionary! {}, encoded_crop));
             update_page_boxes(doc, page_id, new_content_id, x1, y1, x2, y2, cut);
-            PageOutcome {
-                page_num,
-                kind: PageOutcomeKind::Fallback,
-                detail: Some(reason),
-            }
+            (
+                PageOutcome {
+                    page_num,
+                    kind: PageOutcomeKind::Fallback,
+                    detail: Some(reason),
+                },
+                old_ids,
+            )
         }
     }
 }

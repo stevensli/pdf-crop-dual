@@ -5,18 +5,18 @@ mod common;
 use pdf_crop_dual::{Mat, clip_intervals_to_bbox, x_extents};
 
 #[test]
-fn 单位矩阵保持坐标() {
+fn identity_matrix_preserves_coordinates() {
     assert_eq!(Mat::I.x_of(3.0, 4.0), 3.0);
 }
 
 #[test]
-fn 平移矩阵移动点() {
+fn translation_matrix_moves_point() {
     let m = Mat::translate(10.0, 5.0);
     assert_eq!(m.x_of(3.0, 4.0), 13.0);
 }
 
 #[test]
-fn mul先应用m1再应用m2() {
+fn mul_applies_m1_then_m2() {
     let scale2 = Mat::of(2.0, 0.0, 0.0, 2.0, 0.0, 0.0);
     // 先平移 10 再缩放 2：x' = 2(x+10) = 2x + 20
     let m = Mat::mul(Mat::translate(10.0, 0.0), scale2);
@@ -27,7 +27,7 @@ fn mul先应用m1再应用m2() {
 }
 
 #[test]
-fn mul平移先于旋转() {
+fn mul_translation_before_rotation() {
     let r90 = Mat::of(0.0, -1.0, 1.0, 0.0, 0.0, 0.0);
     let m = Mat::mul(Mat::translate(10.0, 30.0), r90);
     // 先平移：(x+10, y+30)；再按该矩阵映射 (u, v) → (v, -u)：x' = y + 30
@@ -37,13 +37,14 @@ fn mul平移先于旋转() {
 }
 
 #[test]
-fn 平移合成() {
+/// 两个平移矩阵复合后等于总位移之和
+fn translation_composition() {
     let m = Mat::mul(Mat::translate(1.0, 2.0), Mat::translate(3.0, 4.0));
     assert_eq!(m.x_of(0.0, 0.0), 4.0);
 }
 
 #[test]
-fn 旋转矩阵交换轴() {
+fn rotation_matrix_swaps_axes() {
     // 90° 旋转（该矩阵实现映射 (x, y) → (y, -x)），故 x' = y
     let m = Mat::of(0.0, -1.0, 1.0, 0.0, 0.0, 0.0);
     assert_eq!(m.x_of(3.0, 7.0), 7.0);
@@ -51,7 +52,7 @@ fn 旋转矩阵交换轴() {
 }
 
 #[test]
-fn x_extents缩放与平移() {
+fn x_extents_scale_and_translation() {
     let m = Mat::of(2.0, 0.0, 0.0, 2.0, 5.0, 0.0);
     let (lo, hi) = x_extents(m, &[(1.0, 0.0), (3.0, 0.0), (2.0, 5.0)]);
     assert_eq!(lo, 7.0); // 2*1 + 5
@@ -59,7 +60,7 @@ fn x_extents缩放与平移() {
 }
 
 #[test]
-fn x_extents负缩放min_max正确互换() {
+fn x_extents_negative_scale_min_max_swapped() {
     let m = Mat::of(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     let (lo, hi) = x_extents(m, &[(1.0, 0.0), (3.0, 0.0), (2.0, 0.0)]);
     assert_eq!(lo, -3.0);
@@ -67,14 +68,14 @@ fn x_extents负缩放min_max正确互换() {
 }
 
 #[test]
-fn clip钳位跨边区间并剔除区间外者() {
+fn clip_clamp_crossing_and_drop_outside() {
     let mut iv = vec![(5.0, 15.0), (100.0, 200.0), (20.0, 30.0)];
     clip_intervals_to_bbox(&mut iv, 0, 0.0, 10.0);
     assert_eq!(iv, vec![(5.0, 10.0)]);
 }
 
 #[test]
-fn clip左缘钳位与左外侧剔除() {
+fn clip_clamp_left_edge_and_drop_left_outside() {
     // 左缘钳位（a < bx0）、左侧完全在外剔除、框内原样通过、双缘同时钳位
     let mut iv = vec![(-5.0, 3.0), (-20.0, -5.0), (2.0, 8.0), (-5.0, 100.0)];
     clip_intervals_to_bbox(&mut iv, 0, 0.0, 10.0);
@@ -82,7 +83,7 @@ fn clip左缘钳位与左外侧剔除() {
 }
 
 #[test]
-fn clip只处理mark之后的区间() {
+fn clip_only_intervals_after_mark() {
     // 前缀区间刻意选用裁剪下会变化的形态：忽略 mark（全部裁剪）的实现会失败
     let mut iv = vec![(5.0, 15.0), (5.0, 15.0)];
     clip_intervals_to_bbox(&mut iv, 1, 0.0, 10.0);
@@ -90,7 +91,7 @@ fn clip只处理mark之后的区间() {
 }
 
 #[test]
-fn clip退化区间被丢弃() {
+fn clip_degenerate_intervals_dropped() {
     let mut iv = vec![(10.0, 10.0), (12.0, 8.0)];
     clip_intervals_to_bbox(&mut iv, 0, 0.0, 10.0);
     assert!(iv.is_empty());

@@ -1,5 +1,4 @@
 //! get_mediabox / get_resources / page_resources_dict 单元测试
-#![allow(non_snake_case)]
 
 mod common;
 
@@ -18,7 +17,7 @@ fn int_vec(xs: &[i32]) -> Object {
 }
 
 #[test]
-fn mediabox页内Real() {
+fn mediabox_inline_real() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -33,7 +32,7 @@ fn mediabox页内Real() {
 }
 
 #[test]
-fn mediabox页内Integer兼容() {
+fn mediabox_inline_integer_compatible() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -48,7 +47,7 @@ fn mediabox页内Integer兼容() {
 }
 
 #[test]
-fn mediabox从Parent继承() {
+fn mediabox_inherited_from_parent() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -63,7 +62,7 @@ fn mediabox从Parent继承() {
 }
 
 #[test]
-fn mediabox缺失报错() {
+fn mediabox_missing_errors() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -75,7 +74,7 @@ fn mediabox缺失报错() {
 }
 
 #[test]
-fn mediabox含非数字报错() {
+fn mediabox_non_numeric_errors() {
     let mut doc = Document::new();
     let arr = Object::Array(vec![
         Object::Integer(0),
@@ -94,7 +93,7 @@ fn mediabox含非数字报错() {
 }
 
 #[test]
-fn resources页内内联() {
+fn resources_inline() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -112,7 +111,7 @@ fn resources页内内联() {
 }
 
 #[test]
-fn resources经引用() {
+fn resources_via_reference() {
     let mut doc = Document::new();
     let res_id = doc.add_object(Object::Dictionary(dictionary! { "Font" => dictionary! {} }));
     let (page_id, _) = page_tree(
@@ -131,7 +130,7 @@ fn resources经引用() {
 }
 
 #[test]
-fn resources从Parent继承() {
+fn resources_inherited_from_parent() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -149,7 +148,7 @@ fn resources从Parent继承() {
 }
 
 #[test]
-fn page_resources_dict三种情形() {
+fn page_resources_dict_three_cases() {
     let mut doc = Document::new();
     // 内联字典
     let (p1, _) = page_tree(
@@ -179,7 +178,7 @@ fn page_resources_dict三种情形() {
 }
 
 #[test]
-fn mediabox长度非4报错() {
+fn mediabox_length_not_4_errors() {
     // 回归：长度未校验时 main.rs 直接索引 mediabox[0..3]，畸形页在
     // 并行线程内 panic、整进程终止
     let mut doc = Document::new();
@@ -194,7 +193,7 @@ fn mediabox长度非4报错() {
 }
 
 #[test]
-fn mediabox间接元素解引用() {
+fn mediabox_indirect_elements_deref() {
     // 回归：元素为间接引用时旧实现 as_float 失败误报「非数字值」
     let mut doc = Document::new();
     let w_id = doc.add_object(Object::Integer(1008));
@@ -217,7 +216,7 @@ fn mediabox间接元素解引用() {
 }
 
 #[test]
-fn mediabox多级Parent继承() {
+fn mediabox_multilevel_parent_inheritance() {
     // 回归：页树继承只爬一跳时，MediaBox 定义在祖父 Pages 节点的页面
     // 被误判缺失；现沿 Parent 链递归
     let mut doc = Document::new();
@@ -247,7 +246,7 @@ fn mediabox多级Parent继承() {
 }
 
 #[test]
-fn get_page_box继承CropBox() {
+fn get_page_box_inherited_cropbox() {
     let mut doc = Document::new();
     let (page_id, _) = page_tree(
         &mut doc,
@@ -285,7 +284,7 @@ fn page_with_contents(doc: &mut Document, contents: Object) -> (ObjectId, Dictio
 }
 
 #[test]
-fn page_content_decoded普通流与数组() {
+fn page_content_decoded_plain_stream_and_array() {
     let mut doc = Document::new();
     let s1 = doc.add_object(Object::Stream(Stream::new(
         dictionary! {},
@@ -311,7 +310,7 @@ fn page_content_decoded普通流与数组() {
 }
 
 #[test]
-fn page_content_decoded损坏Filter报错() {
+fn page_content_decoded_corrupt_filter_errors() {
     // 回归：声明 FlateDecode 但内容未压缩——lopdf 容错返回 Ok(空)，
     // 严格解码须识别为失败而非返回空字节（旧 get_page_content 还会
     // 回退为压缩字节）
@@ -324,7 +323,7 @@ fn page_content_decoded损坏Filter报错() {
 }
 
 #[test]
-fn page_content_decoded无Contents返回空() {
+fn page_content_decoded_no_contents_empty() {
     let mut doc = Document::new();
     let page_id = doc.add_object(Object::Dictionary(dictionary! {
         "Type" => "Page",

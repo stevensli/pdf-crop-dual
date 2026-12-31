@@ -1,5 +1,4 @@
 //! Walk 内容流遍历单元测试（墨迹 x 区间收集、Form/Image、文本定位、边界情形）
-#![allow(non_snake_case)]
 
 mod common;
 
@@ -34,7 +33,7 @@ fn walk(doc: &Document, content: &str, res: Option<&Dictionary>) -> Vec<(f32, f3
 // ===================== 文本 =====================
 
 #[test]
-fn 文本无字体按1em() {
+fn text_no_font_1em() {
     // F9 不存在 → 字宽回退 1em：'A'+'B' = 20
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -46,7 +45,7 @@ fn 文本无字体按1em() {
 }
 
 #[test]
-fn 文本Tm绝对定位() {
+fn text_tm_absolute_positioning() {
     // 'A' = 500@12pt = 6
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -58,7 +57,7 @@ fn 文本Tm绝对定位() {
 }
 
 #[test]
-fn Td偏移在文本空间经Tm缩放() {
+fn td_offset_in_text_space_scaled_by_tm() {
     // Tm 线性部分 (2,2)：Td(50,0) → e' = 50*2 + 100 = 200；advance 也乘 ptm.a=2
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -70,7 +69,7 @@ fn Td偏移在文本空间经Tm缩放() {
 }
 
 #[test]
-fn Td叠加在Tm之后() {
+fn td_stacked_after_tm() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -81,7 +80,7 @@ fn Td叠加在Tm之后() {
 }
 
 #[test]
-fn CTM平移影响文本位置() {
+fn ctm_translation_affects_text_position() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -93,7 +92,7 @@ fn CTM平移影响文本位置() {
 }
 
 #[test]
-fn CTM缩放影响advance() {
+fn ctm_scale_affects_advance() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -105,7 +104,7 @@ fn CTM缩放影响advance() {
 }
 
 #[test]
-fn TJ数组缩进计入() {
+fn tj_array_indent_counted() {
     // A=5, -500/1000*10=-5, B=10 → 10
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -117,7 +116,7 @@ fn TJ数组缩进计入() {
 }
 
 #[test]
-fn 连续Tj文本矩阵前移() {
+fn consecutive_tj_advances_text_matrix() {
     // 回归：显示后不推进文本矩阵时，同一行内第二个 Tj 仍锚定行首
     // （A=5, B=10 @10pt）
     let (doc, res_id) = doc_with_font();
@@ -130,7 +129,7 @@ fn 连续Tj文本矩阵前移() {
 }
 
 #[test]
-fn 连续TJ与Tj混排前移() {
+fn mixed_tj_and_tj_advance() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -141,7 +140,7 @@ fn 连续TJ与Tj混排前移() {
 }
 
 #[test]
-fn 纯空格显示前移文本矩阵() {
+fn space_only_show_advances_text_matrix() {
     // 纯空格不计区间但仍推进：空格宽 5，B 应落在 100+5+5=110
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -153,7 +152,7 @@ fn 纯空格显示前移文本矩阵() {
 }
 
 #[test]
-fn 显示前移后Td仍以行首为基准() {
+fn td_after_show_still_anchored_to_line_start() {
     // Td 相对行首 tlm 而非当前字形位置：(A) 前移 5 后 Td(50) → 100+50=150
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -165,7 +164,7 @@ fn 显示前移后Td仍以行首为基准() {
 }
 
 #[test]
-fn 纯空格显示不计墨迹() {
+fn space_only_show_no_ink() {
     // BabelDOC 翻译残影：右栏原点处的纯空格 show 串不参与墨迹区间统计，
     // 否则左栏 Form 的墨迹右缘被拉到右栏、空白检测误报「无清晰空白」
     let (doc, res_id) = doc_with_font();
@@ -194,7 +193,7 @@ fn 纯空格显示不计墨迹() {
 }
 
 #[test]
-fn Tw不额外加到非空格字形() {
+fn tw_not_added_to_non_space_glyphs() {
     // 项目口径：str_advance 仅空格按 Tz/100·Tw 加宽，Tw 不逐字形累加
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -206,7 +205,7 @@ fn Tw不额外加到非空格字形() {
 }
 
 #[test]
-fn Tc每字形累加() {
+fn tc_per_glyph() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -217,7 +216,7 @@ fn Tc每字形累加() {
 }
 
 #[test]
-fn Tz仅对空格生效() {
+fn tz_spaces_only() {
     // A: 5, 空格: 5+200/100*2 = 9, B: 10 → 24（Tz 系数 tz/100，Tw 仅经空格项生效）
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -229,7 +228,7 @@ fn Tz仅对空格生效() {
 }
 
 #[test]
-fn 双引号先应用TwTc再换行显示() {
+fn double_quote_applies_tw_tc_then_newline() {
     // " (aw, ac, s)：先设 tw/tc 再换行显示（x 保持行首）；A=6, 空格=8, B=11 → 25
     // 回归（忽略 aw/ac）→ 20 → (100,120)
     let (doc, res_id) = doc_with_font();
@@ -242,7 +241,7 @@ fn 双引号先应用TwTc再换行显示() {
 }
 
 #[test]
-fn 单引号换行显示用当前TwTc() {
+fn single_quote_newline_uses_current_tw_tc() {
     // ' 取显示时刻的当前 tw/tc；回归（忽略 Tw/Tc）→ 20 → (100,120)
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -254,7 +253,7 @@ fn 单引号换行显示用当前TwTc() {
 }
 
 #[test]
-fn 星号换行x仍从行首起() {
+fn t_star_newline_x_from_line_start() {
     // T* 仅下移一行，x 保持行首；两行均 AB=15
     // 回归（T* 带 x 位移）→ 第二行始于 115 → (115,130)
     let (doc, res_id) = doc_with_font();
@@ -267,7 +266,7 @@ fn 星号换行x仍从行首起() {
 }
 
 #[test]
-fn TD含x分量相对定位() {
+fn td_with_x_component_relative_positioning() {
     // TD(tx,ty)：行起点移动 (tx,ty) 并同时设 TL=-ty；x=100+10=110
     // 回归（TD 被忽略）→ (100,105)
     let (doc, res_id) = doc_with_font();
@@ -280,7 +279,7 @@ fn TD含x分量相对定位() {
 }
 
 #[test]
-fn BT外的文本操作被忽略() {
+fn text_ops_outside_bt_ignored() {
     // 第二个 BT 块验证 BT 重置 tlm：不继承第一块行矩阵（e 回到 200 而非叠加到 300）
     let (doc, res_id) = doc_with_font();
     let iv = walk(
@@ -294,40 +293,40 @@ fn BT外的文本操作被忽略() {
 // ===================== 路径 =====================
 
 #[test]
-fn 路径线段范围() {
+fn path_line_segment_range() {
     let (doc, _) = doc_with_font();
     assert_eq!(walk(&doc, "0 0 m 100 0 l S", None), vec![(0.0, 100.0)]);
 }
 
 #[test]
-fn 路径矩形re() {
+fn path_rectangle_re() {
     let (doc, _) = doc_with_font();
     assert_eq!(walk(&doc, "50 0 100 10 re f", None), vec![(50.0, 150.0)]);
 }
 
 #[test]
-fn 路径随cm平移() {
+fn path_shifted_by_cm() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "q 1 0 0 1 100 0 cm 0 0 m 50 0 l S Q", None);
     assert_eq!(iv, vec![(100.0, 150.0)]);
 }
 
 #[test]
-fn 路径随cm缩放() {
+fn path_scaled_by_cm() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "q 2 0 0 2 100 0 cm 0 0 m 10 0 l S Q", None);
     assert_eq!(iv, vec![(100.0, 120.0)]);
 }
 
 #[test]
-fn W丢弃路径() {
+fn w_discards_path() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "0 0 m 100 0 l W 20 0 m 30 0 l f", None);
     assert_eq!(iv, vec![(20.0, 30.0)]);
 }
 
 #[test]
-fn qQ恢复图形状态() {
+fn qq_restores_graphics_state() {
     let (doc, _) = doc_with_font();
     let iv = walk(
         &doc,
@@ -338,7 +337,7 @@ fn qQ恢复图形状态() {
 }
 
 #[test]
-fn m累积多子路径共享终结() {
+fn m_accumulates_subpaths_shared_terminator() {
     // Walk 口径：m 追加新子路径起点，绘制终结汇总全部子路径点集（与重写器多子路径累积一致）
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "0 0 m 10 0 l 20 0 m 30 0 l S", None);
@@ -346,7 +345,7 @@ fn m累积多子路径共享终结() {
 }
 
 #[test]
-fn v_y曲线两点计入范围() {
+fn v_y_curve_two_points_in_range() {
     // v/y 各取 4 个操作数（两个点），与 c 的 3 点不同
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "10 0 m 20 0 40 0 y S", None);
@@ -356,21 +355,21 @@ fn v_y曲线两点计入范围() {
 }
 
 #[test]
-fn 曲线控制点计入范围() {
+fn curve_control_points_in_range() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "5 0 m 10 20 20 30 30 0 c f", None);
     assert_eq!(iv, vec![(5.0, 30.0)]);
 }
 
 #[test]
-fn v追加两点() {
+fn v_appends_two_points() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "0 0 m 10 20 30 0 v f", None);
     assert_eq!(iv, vec![(0.0, 30.0)]);
 }
 
 #[test]
-fn y追加两点() {
+fn y_appends_two_points() {
     // y 臂（与 v 同索引 (0,1)(2,3)）：m(0,0) + y(10,100,20,200) → x∈(0,20)
     // 回归（y 臂缺失）→ (0,0)；回归（索引行列互换 (0,2)(1,3)）→ (0,100)
     let (doc, _) = doc_with_font();
@@ -381,7 +380,7 @@ fn y追加两点() {
 // ===================== Form / Image XObject =====================
 
 #[test]
-fn Form按Matrix定位() {
+fn form_positioned_by_matrix() {
     let mut doc = Document::new();
     let f = form_xobject(
         &mut doc,
@@ -397,7 +396,7 @@ fn Form按Matrix定位() {
 }
 
 #[test]
-fn Form按BBox裁剪() {
+fn form_clipped_by_bbox() {
     let mut doc = Document::new();
     // 内容宽 200，BBox 只给 100 → 裁掉右半
     let f = form_xobject(
@@ -414,7 +413,7 @@ fn Form按BBox裁剪() {
 }
 
 #[test]
-fn Form无BBox不裁剪() {
+fn form_without_bbox_not_clipped() {
     let mut doc = Document::new();
     let f = form_xobject(
         &mut doc,
@@ -430,7 +429,7 @@ fn Form无BBox不裁剪() {
 }
 
 #[test]
-fn Form内文本用自身字体() {
+fn form_text_uses_own_font() {
     let mut doc = Document::new();
     let mut fw = vec![0.0f32; 35];
     fw[0] = 500.0;
@@ -453,7 +452,7 @@ fn Form内文本用自身字体() {
 }
 
 #[test]
-fn Form内qQ平衡的cm不外泄() {
+fn form_balanced_qq_cm_does_not_leak() {
     // Form 内 q/Q 包住的 cm(e=500) 在 Do 后复原；页面文本仍从 x=100 起
     // 回归（cm 外泄）→ 文本 x0=600 → (600,605)
     let mut doc = Document::new();
@@ -478,7 +477,7 @@ fn Form内qQ平衡的cm不外泄() {
 }
 
 #[test]
-fn Image按单位正方形量测() {
+fn image_measured_as_unit_square() {
     let mut doc = Document::new();
     let img = image_xobject(&mut doc, [100.0, 0.0, 0.0, 50.0, 600.0, 10.0]);
     let res = page_resources(&[], &[(b"Im", img)]);
@@ -488,7 +487,7 @@ fn Image按单位正方形量测() {
 }
 
 #[test]
-fn Image在ctm缩放下量测() {
+fn image_measured_under_ctm_scale() {
     // 单位正方形四角 ×(Matrix·ctm)：Matrix=[2,0,0,2,100,0]，ctm=2× → x∈(200,204)
     // 回归（忽略 ctm）→ (100,102)；回归（组合顺序颠倒）→ (100,104)
     let mut doc = Document::new();
@@ -504,7 +503,7 @@ fn Image在ctm缩放下量测() {
 }
 
 #[test]
-fn 同一Form绘制两次各计一次() {
+fn same_form_drawn_twice_counted_each() {
     // seen_forms 为递归栈集合（进入插入、退出移除）：同一 Form 重复 Do
     // 逐次量测，区间数与绘制次数一致
     let mut doc = Document::new();
@@ -522,7 +521,7 @@ fn 同一Form绘制两次各计一次() {
 }
 
 #[test]
-fn 同一Form不同位置两次都计入() {
+fn same_form_twice_at_different_positions_both_counted() {
     // 回归：seen_forms 全局集合会阻断第二次 Do（不同 cm 位置漏测）；
     // 栈语义下两次位置各自量测
     let mut doc = Document::new();
@@ -544,7 +543,7 @@ fn 同一Form不同位置两次都计入() {
 }
 
 #[test]
-fn Form自引用不死循环() {
+fn form_self_reference_no_infinite_loop() {
     // Form 内容引用自身：栈集合在递归内阻断内层 Do，退出后移除；
     // 外层墨迹计入、内层不重复量测
     let mut doc = Document::new();
@@ -585,7 +584,7 @@ fn build_chain(doc: &mut Document, n: usize) -> ObjectId {
 }
 
 #[test]
-fn Form链8层计入() {
+fn form_chain_8_levels_counted() {
     let mut doc = Document::new();
     let res_id = build_chain(&mut doc, 8);
     // walk_form 在 depth 0..7 放行，第 8 层矩形被量测
@@ -594,7 +593,7 @@ fn Form链8层计入() {
 }
 
 #[test]
-fn Form链9层被阻断() {
+fn form_chain_9_levels_blocked() {
     let mut doc = Document::new();
     let res_id = build_chain(&mut doc, 9);
     // depth 8 达到上限，最内层矩形漏测
@@ -605,7 +604,7 @@ fn Form链9层被阻断() {
 // ===================== 内联图像 / 损坏流 / 其他 =====================
 
 #[test]
-fn 内联图像被跳过且不计区间() {
+fn inline_image_skipped_no_interval() {
     let (doc, _) = doc_with_font();
     let content = "0 0 10 10 re f BI << /Length 4 >> ID\nabcd EI 200 0 10 10 re f";
     let iv = walk(&doc, content, None);
@@ -613,7 +612,7 @@ fn 内联图像被跳过且不计区间() {
 }
 
 #[test]
-fn 内联图像缺Length使遍历中止() {
+fn inline_image_missing_length_aborts_walk() {
     let (doc, _) = doc_with_font();
     let content = "0 0 10 10 re f BI << /W 4 >> ID\nabcd EI 200 0 10 10 re f";
     let iv = walk(&doc, content, None);
@@ -621,7 +620,7 @@ fn 内联图像缺Length使遍历中止() {
 }
 
 #[test]
-fn 损坏字符串使遍历中止() {
+fn corrupt_string_aborts_walk() {
     let (doc, _) = doc_with_font();
     let content = "0 0 10 10 re f BT (abc Tj ET 200 0 10 10 re f";
     let iv = walk(&doc, content, None);
@@ -629,14 +628,14 @@ fn 损坏字符串使遍历中止() {
 }
 
 #[test]
-fn 未知操作被忽略() {
+fn unknown_op_ignored() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "foo 0 0 10 10 re f", None);
     assert_eq!(iv, vec![(0.0, 10.0)]);
 }
 
 #[test]
-fn Do未知名称被忽略() {
+fn do_unknown_name_ignored() {
     let (doc, res_id) = doc_with_font();
     let iv = walk(
         &doc,
@@ -647,7 +646,7 @@ fn Do未知名称被忽略() {
 }
 
 #[test]
-fn 无Resources时Do不生效() {
+fn do_no_effect_without_resources() {
     let mut doc = Document::new();
     let f = form_xobject(&mut doc, b"0 0 10 10 re f", None, None, None);
     let _ = f;

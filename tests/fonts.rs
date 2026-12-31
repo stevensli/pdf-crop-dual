@@ -1,5 +1,4 @@
 //! 字体宽度解析与文本 advance 单元测试
-#![allow(non_snake_case)]
 
 mod common;
 
@@ -31,12 +30,12 @@ fn w_range_flat(first: f32, last: f32, w: f32) -> Vec<Object> {
 }
 
 #[test]
-fn str_advance无字体按1em() {
+fn str_advance_no_font_1em() {
     assert_eq!(str_advance(None, b"AB", 12.0, 0.0, 0.0, 100.0), 24.0);
 }
 
 #[test]
-fn str_advance_simple字体() {
+fn str_advance_simple_font() {
     let f = FontInfo::Simple {
         first: 32,
         widths: vec![500.0, 1000.0],
@@ -48,7 +47,7 @@ fn str_advance_simple字体() {
 }
 
 #[test]
-fn glyph_width_simple越界回退1em() {
+fn glyph_width_simple_out_of_range_falls_back_1em() {
     let f = FontInfo::Simple {
         first: 32,
         widths: vec![500.0],
@@ -59,7 +58,7 @@ fn glyph_width_simple越界回退1em() {
 }
 
 #[test]
-fn glyph_width_cid缺省用DW() {
+fn glyph_width_cid_defaults_to_dw() {
     let f = FontInfo::Cid {
         ranges: vec![(0x0041, 0x0041, 600.0)],
         dw: 800.0,
@@ -69,7 +68,7 @@ fn glyph_width_cid缺省用DW() {
 }
 
 #[test]
-fn str_advance_cid按2字节解码() {
+fn str_advance_cid_decodes_2_byte() {
     let f = FontInfo::Cid {
         ranges: vec![(0x0041, 0x0041, 600.0)],
         dw: 800.0,
@@ -86,19 +85,19 @@ fn str_advance_cid按2字节解码() {
 }
 
 #[test]
-fn str_advance_Tc逐字形累加() {
+fn str_advance_tc_per_glyph() {
     assert_eq!(str_advance(None, b"AB", 10.0, 0.0, 0.5, 100.0), 21.0);
 }
 
 #[test]
-fn str_advance_Tz仅对空格生效() {
+fn str_advance_tz_spaces_only() {
     // 空格码 32：附加 tz/100 * tw
     assert_eq!(str_advance(None, b"A B", 10.0, 2.0, 0.0, 100.0), 32.0);
     assert_eq!(str_advance(None, b"A B", 10.0, 2.0, 0.0, 50.0), 31.0);
 }
 
 #[test]
-fn tj_advance含缩进项() {
+fn tj_advance_includes_indent_items() {
     let items = vec![
         Val::Str(b"AB".to_vec()),
         Val::Num(-200.0),
@@ -109,7 +108,7 @@ fn tj_advance含缩进项() {
 }
 
 #[test]
-fn parse_w_array扁平两形式混排() {
+fn parse_w_array_mixed_flat_forms() {
     // ahdual.pdf DTVEUG 的真实形态：1 [300] 3 [711] 13 [631 696] ...（数字与数组顶层交替）
     let doc = Document::new();
     let mut arr = w_arr_flat(1.0, &[300.0]);
@@ -128,7 +127,7 @@ fn parse_w_array扁平两形式混排() {
 }
 
 #[test]
-fn parse_w_array区间逆序自动交换() {
+fn parse_w_array_reversed_range_swapped() {
     // c1 > c2（9 5）：交换后为 [5, 9]，而非静默丢弃
     let doc = Document::new();
     assert_eq!(
@@ -138,7 +137,7 @@ fn parse_w_array区间逆序自动交换() {
 }
 
 #[test]
-fn parse_w_array畸形即停() {
+fn parse_w_array_malformed_stops() {
     let doc = Document::new();
     // 首元素非数字 → 立即停止
     assert!(parse_w_array(&doc, &[Object::Name(b"x".to_vec()), Object::Real(1.0)]).is_empty());
@@ -149,7 +148,7 @@ fn parse_w_array畸形即停() {
 }
 
 #[test]
-fn parse_w_array_u16环绕() {
+fn parse_w_array_u16_wraparound() {
     let doc = Document::new();
     let arr = w_arr_flat(65535.0, &[100.0, 200.0]);
     assert_eq!(
@@ -159,7 +158,7 @@ fn parse_w_array_u16环绕() {
 }
 
 #[test]
-fn parse_w_array间接元素解引用() {
+fn parse_w_array_indirect_element_deref() {
     // /W 元素、宽度子数组与 CID 数字均为间接引用时逐元素解引用后解析
     let mut doc = Document::new();
     let sub_id = doc.add_object(Object::Array(vec![
@@ -181,7 +180,7 @@ fn parse_w_array间接元素解引用() {
 }
 
 #[test]
-fn build_font_info区间重叠后者覆盖() {
+fn build_font_info_overlap_later_wins() {
     // /W：0 100 500 后接 50 60 900：重叠段 50..=60 取后者 900，
     // 其余仍 500；规范化后 3 段且互不重叠
     let mut doc = Document::new();
@@ -217,7 +216,7 @@ fn build_font_info_type1() {
 }
 
 #[test]
-fn build_font_info缺Widths为Unknown() {
+fn build_font_info_missing_widths_unknown() {
     let mut doc = Document::new();
     let dict = dictionary! { "Subtype" => "Type1" };
     let id = doc.add_object(Object::Dictionary(dict));
@@ -256,7 +255,7 @@ fn build_font_info_type0_cid() {
 }
 
 #[test]
-fn build_font_info缺DescendantFonts() {
+fn build_font_info_missing_descendant_fonts() {
     let mut doc = Document::new();
     let dict = dictionary! { "Subtype" => "Type0" };
     let id = doc.add_object(Object::Dictionary(dict));
@@ -271,7 +270,7 @@ fn build_font_info缺DescendantFonts() {
 }
 
 #[test]
-fn build_font_info间接Widths与FirstChar() {
+fn build_font_info_indirect_widths_and_firstchar() {
     // 回归：/Widths、/FirstChar 为间接引用时旧实现直接判 Unknown
     let mut doc = Document::new();
     let widths_id = doc.add_object(Object::Array(vec![
@@ -292,7 +291,7 @@ fn build_font_info间接Widths与FirstChar() {
 }
 
 #[test]
-fn build_cid_font_info间接W与DW() {
+fn build_cid_font_info_indirect_w_and_dw() {
     // 回归：/W、/DW 为间接引用时旧实现 DW 默认 1000、widths 为空
     let mut doc = Document::new();
     let w_id = doc.add_object(Object::Array(vec![
@@ -326,7 +325,7 @@ fn build_cid_font_info间接W与DW() {
 }
 
 #[test]
-fn resolve_font缓存与失败路径() {
+fn resolve_font_cache_and_failure_paths() {
     let mut doc = Document::new();
     let f = type1_font(&mut doc, 32, &[500.0]);
     let res = page_resources(&[(b"F1", f)], &[]);

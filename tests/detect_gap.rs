@@ -8,7 +8,7 @@ const X1: f32 = 0.0;
 const X2: f32 = 1008.0; // 中线 504
 
 #[test]
-fn 正常双栏() {
+fn normal_two_columns() {
     // 左最大右缘 400 → +2；右最小左缘 560 → -2
     assert_eq!(
         detect_gap(&[(72.0, 400.0), (560.0, 900.0)], X1, X2),
@@ -22,7 +22,7 @@ fn 正常双栏() {
 }
 
 #[test]
-fn 跨中线无空白() {
+fn crossing_midline_no_gap() {
     assert_eq!(detect_gap(&[(400.0, 600.0)], X1, X2), None);
     // 跨线 + 两侧齐全：跨线 early-return，而非只取同侧区间
     assert_eq!(
@@ -32,13 +32,13 @@ fn 跨中线无空白() {
 }
 
 #[test]
-fn 余量后不足10pt无空白() {
+fn below_10pt_after_margin_no_gap() {
     // l = 500+2 = 502, r = 510-2 = 508 → 宽 6 < 10
     assert_eq!(detect_gap(&[(0.0, 500.0), (510.0, 800.0)], X1, X2), None);
 }
 
 #[test]
-fn 余量后恰好10pt保留() {
+fn exactly_10pt_after_margin_kept() {
     // l = 496+2 = 498, r = 510-2 = 508 → 宽 10，不 < 10
     assert_eq!(
         detect_gap(&[(0.0, 496.0), (510.0, 800.0)], X1, X2),
@@ -47,14 +47,14 @@ fn 余量后恰好10pt保留() {
 }
 
 #[test]
-fn 单边内容与空列表无空白() {
+fn single_sided_or_empty_no_gap() {
     assert_eq!(detect_gap(&[(0.0, 400.0)], X1, X2), None);
     assert_eq!(detect_gap(&[(600.0, 900.0)], X1, X2), None);
     assert_eq!(detect_gap(&[], X1, X2), None);
 }
 
 #[test]
-fn 贴中线边界归属() {
+fn midline_boundary_ownership() {
     // b == mid 归左、a == mid 归右（严格不等式才判跨线）：宽间隙下贴线区间照常分类
     assert_eq!(
         detect_gap(&[(0.0, 504.0), (600.0, 900.0)], X1, X2),
@@ -69,7 +69,7 @@ fn 贴中线边界归属() {
 }
 
 #[test]
-fn 多区间取极值且与顺序无关() {
+fn multiple_intervals_extremes_order_independent() {
     let v = detect_gap(
         &[
             (72.0, 380.0),

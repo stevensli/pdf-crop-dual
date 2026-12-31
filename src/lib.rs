@@ -148,6 +148,32 @@ pub fn page_resources_dict<'a>(
         })
 }
 
+/// 页面 `/Rotate` 是否禁止按用户空间水平裁剪：仅 0/180 度时用户空间的
+/// 水平平移仍对应视觉上的水平位移（180 度左右镜像，间隙照样收拢）；90/270
+/// 度时水平平移会变成视觉上的竖直平移，裁剪会破坏版面。返回被禁用的
+/// 归一化角度（`[0, 360)`；非法角度如 45 度也禁用），`None` 表示可处理
+/// （缺失、0、180、360 度）。`/Rotate` 存在但非数字（或引用不可解）时
+/// 返回 `Some(f32::NAN)`：无法证明页面未旋转，保守禁用——这是显式检查，
+/// 不再隐含「页面未旋转」的假设
+pub fn blocked_rotate_angle(
+    doc: &Document,
+    page_dict: &Dictionary,
+    page_id: ObjectId,
+) -> Option<f32> {
+    let obj = page_inherit(doc, page_dict, page_id, b"Rotate").ok()?;
+    match deref_num(doc, obj) {
+        Some(v) if v.is_finite() => {
+            let r = ((v % 360.0) + 360.0) % 360.0;
+            if r == 0.0 || r == 180.0 {
+                None
+            } else {
+                Some(r)
+            }
+        }
+        _ => Some(f32::NAN),
+    }
+}
+
 /// 解压内容流并校验：声明了 `/Filter` 但解码结果为空而原始字节非空时视为
 /// 解码失败——lopdf 的 zlib 解码对损坏输入容错返回 `Ok(空)`（先试 zlib 再
 /// 退 raw deflate），只看 `Err` 抓不住损坏流；合法的空流原始字节亦为空，
@@ -343,6 +369,27 @@ fn collect_reach(doc: &Document, res: &Dictionary, reach: &mut HashSet<ObjectId>
         };
         if let Some(fres) = sub_dict(doc, &st.dict, b"Resources") {
             collect_reach(doc, fres, reach, depth + 1);
+        }
+    }
+}
+
+/// 删除已被替换且全文档无任何引用的旧页面内容流（全部页面写回后统一调用，
+/// 一次引用计数深扫）：计数为 0 的对象从未被渲染引用，删除不改变任何页面的
+/// 渲染结果，仅消除全量重写留下的孤儿对象（输出体积）。只做
+/// `doc.objects.remove`，绝不改写任何引用——计数口径与 `DescendGuard`
+/// 一致（深扫全部对象、深度上限 64）；仍被其他页面或 Form 引用的共享内容
+/// 流计数 > 0 时保留。未处理（跳过）的页面其内容流不进入 `ids`
+pub fn prune_unreferenced(doc: &mut Document, ids: &[ObjectId]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut counts: HashMap<ObjectId, usize> = HashMap::new();
+    for o in doc.objects.values() {
+        count_walk(o, &mut counts, 0);
+    }
+    for id in ids {
+        if counts.get(id).copied().unwrap_or(0) == 0 {
+            doc.objects.remove(id);
         }
     }
 }

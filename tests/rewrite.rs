@@ -1,5 +1,4 @@
 //! rewrite_page 格式保留式重写单元测试（分类、文本移位修正、Form/Image、回退、与 Walk 一致性）
-#![allow(non_snake_case)]
 
 mod common;
 
@@ -30,7 +29,7 @@ fn res_of(doc: &Document, id: ObjectId) -> &Dictionary {
 // 以下多数用例使用 band [500, 600)（band_left=500, cut=100）
 
 #[test]
-fn 左侧原样右侧左移() {
+fn left_unchanged_right_shifted_left() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -85,7 +84,7 @@ fn 左侧原样右侧左移() {
 }
 
 #[test]
-fn 右侧Tm原点仅取CTM逆修正() {
+fn right_tm_origin_uses_only_ctm_inverse_correction() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -134,7 +133,7 @@ fn 右侧Tm原点仅取CTM逆修正() {
 }
 
 #[test]
-fn Td从左跨到右() {
+fn td_from_left_to_right() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -186,7 +185,7 @@ fn Td从左跨到右() {
 }
 
 #[test]
-fn Td从右跨到左() {
+fn td_from_right_to_left() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -214,7 +213,7 @@ fn Td从右跨到左() {
 }
 
 #[test]
-fn 文本跨带回退() {
+fn text_crossing_band_falls_back() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 无字体信息：'A'+'B' = 20 → [490, 510] 跨移除带
@@ -231,7 +230,7 @@ fn 文本跨带回退() {
 }
 
 #[test]
-fn 路径边界与跨带() {
+fn path_boundary_and_cross_band() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 左缘恰在 band_left+cut → 保守判跨带
@@ -259,7 +258,7 @@ fn 路径边界与跨带() {
 }
 
 #[test]
-fn 多子路径独立分类() {
+fn subpaths_classified_independently() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -294,7 +293,7 @@ fn 多子路径独立分类() {
 }
 
 #[test]
-fn cm内路径按操作空间平移() {
+fn path_in_cm_shifted_in_op_space() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -363,7 +362,7 @@ fn cm内路径按操作空间平移() {
 }
 
 #[test]
-fn Form_Do分类() {
+fn form_do_classification() {
     let mut doc = Document::new();
     let fl = form_xobject(&mut doc, b"72 0 300 10 re f", None, None, None); // 墨迹 [72,372]
     let fr = form_xobject(
@@ -394,7 +393,7 @@ fn Form_Do分类() {
 }
 
 #[test]
-fn Form跨带回退() {
+fn form_cross_band_falls_back() {
     let mut doc = Document::new();
     let f = form_xobject(&mut doc, b"450 0 100 10 re f", None, None, None);
     let res = page_resources(&[], &[(b"FL", f)]);
@@ -405,7 +404,7 @@ fn Form跨带回退() {
 }
 
 #[test]
-fn Form无墨迹原样通过() {
+fn form_without_ink_passes_through() {
     let mut doc = Document::new();
     let f = form_xobject(&mut doc, b"q Q", None, None, None);
     let res = page_resources(&[], &[(b"FE", f)]);
@@ -424,7 +423,7 @@ fn Form无墨迹原样通过() {
 // ===================== Form 跨带下探就地重写 =====================
 
 #[test]
-fn Form跨带下探就地平移内层() {
+fn form_cross_band_descent_shifts_inner_in_place() {
     let mut doc = Document::new();
     let mut widths = vec![0.0f32; 35];
     widths[33] = 500.0; // 'A'
@@ -470,7 +469,7 @@ fn Form跨带下探就地平移内层() {
 }
 
 #[test]
-fn 共享Form下探守卫() {
+fn shared_form_descent_guard() {
     let mut doc = Document::new();
     // FI 被两个外层 Form 引用（全文档引用计数 2）：就地重写会波及其他页面 → 回退
     let fi_id = form_xobject(
@@ -492,7 +491,7 @@ fn 共享Form下探守卫() {
 }
 
 #[test]
-fn 下探失败冒泡内部原因() {
+fn descent_failure_bubbles_inner_reason() {
     let mut doc = Document::new();
     // FI 墨迹 [450,550] 跨带 → 下探；Form 内子路径同样跨带 → 首个失败点冒泡
     let fi_id = form_xobject(&mut doc, b"450 0 100 10 re f", None, None, None);
@@ -508,7 +507,7 @@ fn 下探失败冒泡内部原因() {
 }
 
 #[test]
-fn Form循环引用下探守卫() {
+fn form_cycle_descent_guard() {
     let mut doc = Document::new();
     // FA 内容引用自身：Walk 的 seen_forms 防环可量测，下探守卫拒绝循环重写
     let fa_id = form_xobject(
@@ -534,7 +533,7 @@ fn Form循环引用下探守卫() {
 // ===================== 审查修复：守卫/资源回退/操作数 =====================
 
 #[test]
-fn 共享Resources跨页下探守卫() {
+fn shared_resources_cross_page_descent_guard() {
     let mut doc = Document::new();
     // F1 墨迹跨带 [72,82]∪[700,710]，仅被一个「两页共享」的 Resources 字典引用：
     // 引用计数 = 1 通过旧守卫，但就地重写会同时污染另一页的渲染
@@ -580,7 +579,7 @@ fn 共享Resources跨页下探守卫() {
 }
 
 #[test]
-fn 下探子重写器继承调用方Resources() {
+fn descent_child_rewriter_inherits_caller_resources() {
     let mut doc = Document::new();
     // F2：右栏路径 [660,670]
     let f2_id = form_xobject(&mut doc, b"660 0 10 10 re f", None, None, None);
@@ -622,7 +621,7 @@ fn 下探子重写器继承调用方Resources() {
 }
 
 #[test]
-fn BMC带字典操作数回退() {
+fn bmc_with_dict_operand_falls_back() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // BMC 带字典操作数：词法器整体吞弃字典、无法重发——裸 BMC 输出为非法 PDF
@@ -652,7 +651,7 @@ fn BMC带字典操作数回退() {
 }
 
 #[test]
-fn 双引号畸形操作数记录具体原因() {
+fn double_quote_malformed_operands_record_reason() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // `"` 缺字符串操作数（仅 aw ac）：回退原因应具体，不得退化为「未知原因」
@@ -661,7 +660,7 @@ fn 双引号畸形操作数记录具体原因() {
 }
 
 #[test]
-fn Image_Do分类() {
+fn image_do_classification() {
     let mut doc = Document::new();
     let il = image_xobject(&mut doc, [100.0, 0.0, 0.0, 50.0, 100.0, 10.0]); // [100,200]
     let ir = image_xobject(&mut doc, [100.0, 0.0, 0.0, 50.0, 620.0, 10.0]); // [620,720]
@@ -685,7 +684,7 @@ fn Image_Do分类() {
 }
 
 #[test]
-fn cm定位右侧文本块合成Tm() {
+fn cm_positioned_right_text_block_synthesizes_tm() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -715,7 +714,7 @@ fn cm定位右侧文本块合成Tm() {
 }
 
 #[test]
-fn cm定位左侧文本块不合成Tm() {
+fn cm_positioned_left_text_block_no_synthetic_tm() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -743,7 +742,7 @@ fn cm定位左侧文本块不合成Tm() {
 }
 
 #[test]
-fn T星号分解为Td() {
+fn t_star_decomposed_to_td() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -775,7 +774,7 @@ fn T星号分解为Td() {
 }
 
 #[test]
-fn 单引号分解为Td加Tj() {
+fn single_quote_decomposed_to_td_and_tj() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -806,7 +805,7 @@ fn 单引号分解为Td加Tj() {
 }
 
 #[test]
-fn 双引号重发TwTc且首行移承载移位() {
+fn double_quote_reemits_tw_tc_and_first_line_carries_shift() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -838,7 +837,7 @@ fn 双引号重发TwTc且首行移承载移位() {
 }
 
 #[test]
-fn 块内颜色状态操作原样保留() {
+fn appearance_ops_in_block_preserved() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -865,7 +864,7 @@ fn 块内颜色状态操作原样保留() {
 }
 
 #[test]
-fn 块外颜色操作原样通过() {
+fn appearance_ops_outside_block_pass_through() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 文本块外的 6 类颜色操作不产生墨迹，原样通过且不触发回退，不影响后续路径分类
@@ -894,7 +893,7 @@ fn 块外颜色操作原样通过() {
 }
 
 #[test]
-fn 整数数值操作数保持整数形式() {
+fn integer_operands_stay_integer_form() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // PDF 规范要求 J/j（线帽/线连接）操作数为整数，gs 对 `1.0 J` 报
@@ -959,7 +958,7 @@ fn 整数数值操作数保持整数形式() {
 }
 
 #[test]
-fn 不支持语法回退() {
+fn unsupported_syntax_falls_back() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 未知操作
@@ -1013,7 +1012,7 @@ fn 不支持语法回退() {
 }
 
 #[test]
-fn Do未知XObject回退() {
+fn do_unknown_xobject_falls_back() {
     // 回归：未知 XObject 原样发射时右侧墨迹不平移、留在移除带内；
     // 无法分类的 Do 一律回退
     let (doc, res_id) = doc_with_font();
@@ -1026,7 +1025,7 @@ fn Do未知XObject回退() {
 }
 
 #[test]
-fn Do无Resources回退() {
+fn do_without_resources_falls_back() {
     let (doc, _) = doc_with_font();
     let err = rewrite_page(&doc, b"/F1 Do", None, 500.0, 100.0).expect_err("应回退");
     assert!(
@@ -1036,7 +1035,7 @@ fn Do无Resources回退() {
 }
 
 #[test]
-fn Do未知子类型回退() {
+fn do_unknown_subtype_falls_back() {
     let mut doc = Document::new();
     let id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
     let res = page_resources(&[], &[(b"FX", id)]);
@@ -1047,7 +1046,7 @@ fn Do未知子类型回退() {
 }
 
 #[test]
-fn Form流解压失败回退() {
+fn form_stream_decompress_failure_falls_back() {
     let mut doc = Document::new();
     let f = form_xobject(&mut doc, b"600 0 10 10 re f", None, None, None);
     // 声明 FlateDecode 但内容未压缩：解压失败，不可原样通过
@@ -1062,7 +1061,7 @@ fn Form流解压失败回退() {
 }
 
 #[test]
-fn 词法错误截断回退() {
+fn lexer_error_truncation_falls_back() {
     // 回归：next_item 对 EOF 与词法错误都返回 None，旧实现把处理前缀
     // 当作成功输出、静默丢弃剩余操作
     let (doc, _) = doc_with_font();
@@ -1083,7 +1082,7 @@ fn 词法错误截断回退() {
 }
 
 #[test]
-fn v_y右侧两点都平移() {
+fn v_y_right_both_points_shifted() {
     // v/y 各取 4 个操作数（两个点）：右侧子路径须两点都左移 cut
     let (doc, _) = doc_with_font();
     for op in ["v", "y"] {
@@ -1104,7 +1103,7 @@ fn v_y右侧两点都平移() {
 }
 
 #[test]
-fn Td同侧不变() {
+fn td_same_side_unchanged() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1154,7 +1153,7 @@ fn Td同侧不变() {
 }
 
 #[test]
-fn Td落带内回退() {
+fn td_landing_in_band_falls_back() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 新位置 100+400=500 == band_left，不满足严格不等式 → None
@@ -1171,7 +1170,7 @@ fn Td落带内回退() {
 }
 
 #[test]
-fn 文本左缘hi严格小于band_left() {
+fn text_left_edge_hi_strictly_below_band_left() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 'A'=5pt → [490,495]，hi < 500 → 左侧原样
@@ -1209,7 +1208,7 @@ fn 文本左缘hi严格小于band_left() {
 }
 
 #[test]
-fn h闭合不增点() {
+fn h_close_adds_no_point() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1235,7 +1234,7 @@ fn h闭合不增点() {
 }
 
 #[test]
-fn Wn裁剪子路径同样分类() {
+fn wn_clipped_subpaths_classified_same() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1262,7 +1261,7 @@ fn Wn裁剪子路径同样分类() {
 }
 
 #[test]
-fn ET必发且块后路径完整() {
+fn et_always_emitted_and_path_after_block_intact() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1291,7 +1290,7 @@ fn ET必发且块后路径完整() {
 }
 
 #[test]
-fn 块外文本操作原样通过() {
+fn text_ops_outside_block_pass_through() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1321,7 +1320,7 @@ fn 块外文本操作原样通过() {
 }
 
 #[test]
-fn sh与BDC回退() {
+fn sh_and_bdc_fall_back() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // sh（着色填充，未知操作）
@@ -1331,7 +1330,7 @@ fn sh与BDC回退() {
 }
 
 #[test]
-fn ctm缩放下右路径操作空间偏移() {
+fn right_path_op_space_offset_under_ctm_scale() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1358,7 +1357,7 @@ fn ctm缩放下右路径操作空间偏移() {
 }
 
 #[test]
-fn m前构造操作进preamble原样补发() {
+fn ops_before_m_go_to_preamble_reemitted() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     let out = rewrite_page(
@@ -1384,7 +1383,7 @@ fn m前构造操作进preamble原样补发() {
 }
 
 #[test]
-fn 重写输出与Walk口径一致() {
+fn rewrite_output_matches_walk_measurement() {
     let mut doc = Document::new();
     let fl = form_xobject(&mut doc, b"72 0 300 10 re f", None, None, None);
     let fr = form_xobject(
@@ -1427,7 +1426,7 @@ fn 重写输出与Walk口径一致() {
 }
 
 #[test]
-fn 回退时返回原因() {
+fn fallback_returns_reason() {
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
     // 未知操作：原因含操作名

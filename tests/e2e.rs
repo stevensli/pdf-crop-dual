@@ -123,7 +123,7 @@ fn assert_fallback_content(doc: &Document, page_id: ObjectId, form_name: &[u8], 
 // ===================== 测试 1-5 =====================
 
 #[test]
-fn cli_参数错误() {
+fn cli_arg_errors() {
     let s = test_pdf().to_str().unwrap();
     let out_path = tmp_file("err.pdf");
     let out = out_path.to_str().unwrap();
@@ -146,7 +146,7 @@ fn cli_参数错误() {
 }
 
 #[test]
-fn cli_过宽收敛且超小宽度拒绝() {
+fn cli_overwide_converges_and_tiny_rejected() {
     let s = test_pdf().to_str().unwrap();
     // spec=0.5 → cut=0.5 <= 1 → exit 1
     let out = tmp_file("out05.pdf");
@@ -156,7 +156,7 @@ fn cli_过宽收敛且超小宽度拒绝() {
 }
 
 #[test]
-fn e2e_正常裁剪输出框() {
+fn e2e_normal_crop_output_boxes() {
     let input = test_pdf();
     let out = tmp_file("out100.pdf");
     let (code, stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "100"]);
@@ -178,7 +178,7 @@ fn e2e_正常裁剪输出框() {
 }
 
 #[test]
-fn e2e_超宽收敛到最小空白() {
+fn e2e_overwide_converges_to_min_gap() {
     let input = test_pdf();
     let out = tmp_file("out500.pdf");
     let (code, stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "500"]);
@@ -209,7 +209,7 @@ fn e2e_超宽收敛到最小空白() {
 }
 
 #[test]
-fn e2e_格式保留结构() {
+fn e2e_format_preserved_structure() {
     let input = test_pdf();
     let out = tmp_file("out100b.pdf");
     let (code, _stdout, stderr) =
@@ -266,7 +266,7 @@ fn e2e_格式保留结构() {
 // ===================== gs 依赖测试（gs 缺失时跳过） =====================
 
 #[test]
-fn e2e_文本层1倍() {
+fn e2e_text_layer_single() {
     if !gs_available() {
         eprintln!("跳过 e2e_文本层：系统未安装 gs（ghostscript）");
         return;
@@ -327,7 +327,7 @@ fn span_fallback_pdf() -> PathBuf {
 }
 
 #[test]
-fn e2e_回退页文本层2倍() {
+fn e2e_fallback_text_layer_doubled() {
     if !gs_available() {
         eprintln!("跳过 e2e_回退2倍：系统未安装 gs（ghostscript）");
         return;
@@ -344,7 +344,7 @@ fn e2e_回退页文本层2倍() {
 }
 
 #[test]
-fn e2e_像素手工裁剪全等() {
+fn e2e_pixel_hand_cropped_equal() {
     if !gs_available() {
         eprintln!("跳过 e2e_像素手工裁剪：系统未安装 gs（ghostscript）");
         return;
@@ -378,7 +378,7 @@ fn e2e_像素手工裁剪全等() {
 }
 
 #[test]
-fn e2e_墨迹范围左移() {
+fn e2e_ink_range_shifted_left() {
     if !gs_available() {
         eprintln!("跳过 e2e_墨迹范围：系统未安装 gs（ghostscript）");
         return;
@@ -405,7 +405,7 @@ fn e2e_墨迹范围左移() {
 
 #[test]
 #[ignore = "全 74 页逐像素深检较慢（约 2~5 分钟），手动运行: cargo test --test e2e -- --ignored"]
-fn e2e_全部页像素全等() {
+fn e2e_all_pages_pixel_equal() {
     if !gs_available() {
         eprintln!("跳过 e2e_全部页像素全等：系统未安装 gs（ghostscript）");
         return;
@@ -449,7 +449,7 @@ fn homlp_pdf() -> Option<&'static Path> {
 
 #[test]
 #[ignore = "homlp.pdf 为 73MB 真实文档，全档处理与渲染较慢；手动运行: cargo test --test e2e -- --ignored"]
-fn e2e_homlp_下探页12与169() {
+fn e2e_homlp_descent_pages_12_and_169() {
     let Some(input) = homlp_pdf() else {
         eprintln!("跳过 homlp 下探验证：homlp.pdf 不存在");
         return;
@@ -511,7 +511,7 @@ fn e2e_homlp_下探页12与169() {
 /// 同输入两次运行输出必须逐字节一致：并行阶段（扫描/规划）只读共享文档，
 /// 写回按页序串行（add_object 顺序分配 ID），rayon 调度不影响结果
 #[test]
-fn e2e_确定性_同输入两次运行输出逐字节一致() {
+fn e2e_deterministic_byte_identical_runs() {
     let input = test_pdf();
     let input_s = input.to_str().unwrap();
     let out1 = tmp_file("det-a.pdf");
@@ -527,7 +527,7 @@ fn e2e_确定性_同输入两次运行输出逐字节一致() {
 }
 
 #[test]
-fn e2e_cropbox为检测基准() {
+fn e2e_cropbox_is_detection_baseline() {
     // 回归：空白检测只用 MediaBox 中线时，CropBox 比 MediaBox 窄的页面
     // 检测基准错位——本例墨迹 [501,600] 横跨 MediaBox 中线 504（判无空白），
     // 但不横跨可见 CropBox 中线 500（应检测到空白 [434,499]）
@@ -580,7 +580,7 @@ fn e2e_cropbox为检测基准() {
 /// 进入总结跳过清单，且「总页数」等于「重写+回退+跳过」之和；
 /// 回退原因须区分空白页（无墨迹）与有内容但无清晰空白的页
 #[test]
-fn e2e_扫描剔除页进入总结跳过清单() {
+fn e2e_scanned_excluded_pages_in_summary_skip_list() {
     let mut doc = Document::new();
     // 第 1 页：有效空白页（无墨迹 → 空白页措辞 → 页宽对称调整）
     let res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
@@ -657,4 +657,81 @@ fn e2e_扫描剔除页进入总结跳过清单() {
         stdout.contains("- 第 3 页: 未检测到中间空白，按页面对称处理"),
         "有内容无空白页应保持旧措辞: {stdout}"
     );
+}
+
+/// /Rotate 90 度页跳过（水平平移会变成视觉竖直平移）；180 度几何安全照常处理
+#[test]
+fn e2e_rotate90_skipped_rotate180_processed() {
+    let mut doc = Document::new();
+    // 左右两团矩形、中间留空白的页内容（可检测到空白）
+    let gap_content = b"72 100 360 461 re f 648 100 360 461 re f".to_vec();
+    let mk_page = |doc: &mut Document, rotate: Option<i64>| {
+        let res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            gap_content.clone(),
+        )));
+        let mut entries: Vec<(Vec<u8>, Object)> = vec![
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1008),
+                    Object::Integer(661),
+                ]),
+            ),
+            (b"Resources".to_vec(), Object::Reference(res_id)),
+            (b"Contents".to_vec(), Object::Reference(content_id)),
+        ];
+        if let Some(r) = rotate {
+            entries.push((b"Rotate".to_vec(), Object::Integer(r)));
+        }
+        let mut d = Dictionary::new();
+        for (k, v) in entries {
+            d.set(k, v);
+        }
+        doc.add_object(Object::Dictionary(d))
+    };
+    let p1 = mk_page(&mut doc, Some(90)); // 旋转 90 度：跳过
+    let p2 = mk_page(&mut doc, Some(180)); // 旋转 180 度：几何安全，照常处理
+    let p3 = mk_page(&mut doc, None);
+    let pages_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![
+            Object::Reference(p1),
+            Object::Reference(p2),
+            Object::Reference(p3),
+        ],
+        "Count" => 3,
+    }));
+    let catalog_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    }));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    let input = tmp_file("rotate.pdf");
+    doc.save(&input).expect("保存合成 PDF 失败");
+
+    let out = tmp_file("rotate-out.pdf");
+    let (code, stdout, _stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "50"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("总页数: 3"), "stdout: {stdout}");
+    assert!(stdout.contains("跳过: 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("- 第 1 页:") && stdout.contains("/Rotate 90"),
+        "旋转页应在跳过清单中并说明角度: {stdout}"
+    );
+    // 第 1 页原样保留（宽 1008），第 2/3 页收窄 50 pt（宽 958）
+    let out_doc = Document::load(&out).expect("加载输出失败");
+    let pages = out_doc.get_pages();
+    let width_of = |n: u32| -> f32 {
+        let pid = pages[&n];
+        let d = out_doc.get_object(pid).unwrap().as_dict().unwrap().clone();
+        get_mediabox(&out_doc, &d, pid).unwrap()[2]
+    };
+    assert_eq!(width_of(1), 1008.0, "旋转 90 度页应原样保留");
+    assert_eq!(width_of(2), 958.0, "旋转 180 度页应照常收窄");
+    assert_eq!(width_of(3), 958.0);
 }

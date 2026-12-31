@@ -1,5 +1,4 @@
 //! Tok 内容流词法器单元测试
-#![allow(non_snake_case)]
 
 mod common;
 
@@ -43,7 +42,8 @@ fn is_op(it: &Item, v: &str) -> bool {
 }
 
 #[test]
-fn 数字形式() {
+/// 数值字面量的各种写法（正负号、小数点前/后省略整数部分）均按数值解析
+fn number_forms() {
     let v = items("123 -4.5 +7 .25 3.");
     assert_eq!(v.len(), 5);
     for (i, x) in v.iter().zip([123.0, -4.5, 7.0, 0.25, 3.0]) {
@@ -52,7 +52,7 @@ fn 数字形式() {
 }
 
 #[test]
-fn 孤立符号是错误() {
+fn isolated_symbol_is_error() {
     assert!(matches!(parse("-"), Parsed::Err));
     assert!(items("-x").is_empty());
     assert!(items("").is_empty());
@@ -60,7 +60,7 @@ fn 孤立符号是错误() {
 }
 
 #[test]
-fn 名称与十六进制转义() {
+fn name_and_hex_escape() {
     let v = items("/F1 /Co#6Cor");
     assert!(is_name(val(&v[0]), b"F1"));
     assert!(is_name(val(&v[1]), b"Color")); // C o #6C('l') o r
@@ -71,7 +71,7 @@ fn 名称与十六进制转义() {
 }
 
 #[test]
-fn 字面量串转义() {
+fn literal_string_escapes() {
     let r = |input: &str, expect: &[u8]| {
         assert!(
             matches!(parse(input), Parsed::Val(Val::Str(s)) if s == expect),
@@ -86,23 +86,23 @@ fn 字面量串转义() {
 }
 
 #[test]
-fn 字面量串行续() {
+fn literal_string_line_continuation() {
     assert!(matches!(parse("(a\\\nb)"), Parsed::Val(Val::Str(s)) if s == b"ab"));
     assert!(matches!(parse("(a\\\r\nb)"), Parsed::Val(Val::Str(s)) if s == b"ab"));
 }
 
 #[test]
-fn 字面量串嵌套括号() {
+fn literal_string_nested_parens() {
     assert!(matches!(parse("(a(b)c)"), Parsed::Val(Val::Str(s)) if s == b"a(b)c"));
 }
 
 #[test]
-fn 字面量串未闭合是错误() {
+fn literal_string_unclosed_is_error() {
     assert!(matches!(parse("(abc"), Parsed::Err));
 }
 
 #[test]
-fn 十六进制串() {
+fn hex_string() {
     assert!(matches!(parse("<4849>"), Parsed::Val(Val::Str(s)) if s == b"HI"));
     assert!(matches!(parse("<48 49>"), Parsed::Val(Val::Str(s)) if s == b"HI"));
     // 奇数位补 0：4 → "40" → 0x40
@@ -111,7 +111,7 @@ fn 十六进制串() {
 }
 
 #[test]
-fn 数组嵌套() {
+fn array_nesting() {
     let v = items("[1 2.5 (s) /n [3]]");
     assert_eq!(v.len(), 1);
     assert!(matches!(&v[0], Item::Val(Val::Arr(a)) if a.len() == 5
@@ -121,14 +121,14 @@ fn 数组嵌套() {
 }
 
 #[test]
-fn 数组内裸词与字典被丢弃() {
+fn bare_words_and_dicts_in_array_dropped() {
     let v = items("[BT 1 << /A 2 >> 2]");
     assert!(matches!(&v[0], Item::Val(Val::Arr(a)) if a.len() == 2
         && is_num(&a[0], 1.0) && is_num(&a[1], 2.0)));
 }
 
 #[test]
-fn 字典整体跳过且位置正确() {
+fn dict_skipped_as_whole_position_correct() {
     assert!(matches!(
         parse("<< /A 1 /B [1 2] /C (x) /D 5 0 R >>"),
         Parsed::DictSkipped
@@ -141,7 +141,8 @@ fn 字典整体跳过且位置正确() {
 }
 
 #[test]
-fn 注释() {
+/// `%` 注释（行内与文件尾无换行两种）被词法器跳过，不产生词条
+fn comment() {
     let v = items("% c\n1");
     assert_eq!(v.len(), 1);
     assert!(is_num(val(&v[0]), 1.0));
@@ -150,7 +151,8 @@ fn 注释() {
 }
 
 #[test]
-fn 混合流顺序() {
+/// 数值/名称/字符串/数组/操作符混排时按出现顺序逐项解析
+fn mixed_stream_order() {
     let v = items("1.5 -2 /F1 (abc) [1 2 3] BT");
     assert_eq!(v.len(), 6);
     assert!(is_num(val(&v[0]), 1.5));
@@ -162,7 +164,7 @@ fn 混合流顺序() {
 }
 
 #[test]
-fn 内联图像BI_ID_EI() {
+fn inline_image_bi_id_ei() {
     let data = b"BI << /Width 1 /Length 4 >> ID\nwxyz\nEI S";
     let mut tk = Tok::new(data);
     assert!(matches!(tk.next_item(), Some(Item::Op(ref o)) if o == "BI"));
@@ -171,7 +173,7 @@ fn 内联图像BI_ID_EI() {
 }
 
 #[test]
-fn 内联图像CRLF变体() {
+fn inline_image_crlf_variant() {
     let data = b"BI << /Length 4 >> ID\r\nwxyz\r\nEI";
     let mut tk = Tok::new(data);
     assert!(matches!(tk.next_item(), Some(Item::Op(ref o)) if o == "BI"));
@@ -180,7 +182,7 @@ fn 内联图像CRLF变体() {
 }
 
 #[test]
-fn 孤立分隔符是错误且不崩溃不死循环() {
+fn isolated_delimiter_error_no_crash_no_loop() {
     // 回归：`{`/`}`/`)`/`]` 等落入裸词分支时 read_word 不推进位置返回
     // 空 Vec，旧实现在 next_item 无条件递归直至栈溢出、parse_array 死循环
     for s in [
@@ -212,7 +214,7 @@ fn 孤立分隔符是错误且不崩溃不死循环() {
 }
 
 #[test]
-fn EOF不置错误标记() {
+fn eof_does_not_set_error_flag() {
     // next_item 对 EOF 与词法错误都返回 None，error 标记只在真错误时置位
     let mut tk = Tok::new(b"1 2");
     assert!(matches!(tk.next_item(), Some(Item::Val(Val::Num(n))) if n == 1.0));
@@ -225,7 +227,7 @@ fn EOF不置错误标记() {
 }
 
 #[test]
-fn 内联图像损坏() {
+fn inline_image_corrupt() {
     // 缺 EI
     let data = b"BI << /Length 4 >> ID\nwxyz\nXX";
     let mut tk = Tok::new(data);
