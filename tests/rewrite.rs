@@ -1013,17 +1013,94 @@ fn 不支持语法回退() {
 }
 
 #[test]
-fn Do未知XObject原样通过() {
+fn Do未知XObject回退() {
+    // 回归：未知 XObject 原样发射时右侧墨迹不平移、留在移除带内；
+    // 无法分类的 Do 一律回退
     let (doc, res_id) = doc_with_font();
     let res = res_of(&doc, res_id);
-    let out = rewrite_page(&doc, b"/FMiss Do", Some(res), 500.0, 100.0)
-        .expect("可重写")
-        .content;
-    assert_ops(
-        &out,
-        &[("Do", vec![], vec![], vec![b"FMiss".to_vec()])],
-        "未知 XObject",
+    let err = rewrite_page(&doc, b"/FMiss Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(
+        err.contains("未在 Resources 中找到"),
+        "回退原因应指明未找到: {err}"
     );
+}
+
+#[test]
+fn Do无Resources回退() {
+    let (doc, _) = doc_with_font();
+    let err = rewrite_page(&doc, b"/F1 Do", None, 500.0, 100.0).expect_err("应回退");
+    assert!(
+        err.contains("无可用 Resources"),
+        "回退原因应指明无 Resources: {err}"
+    );
+}
+
+#[test]
+fn Do未知子类型回退() {
+    let mut doc = Document::new();
+    let id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
+    let res = page_resources(&[], &[(b"FX", id)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/FX Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("子类型未知"), "回退原因应指明子类型: {err}");
+}
+
+#[test]
+fn Form流解压失败回退() {
+    let mut doc = Document::new();
+    let f = form_xobject(&mut doc, b"600 0 10 10 re f", None, None, None);
+    // 声明 FlateDecode 但内容未压缩：解压失败，不可原样通过
+    if let Ok(Object::Stream(st)) = doc.get_object_mut(f) {
+        st.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    }
+    let res = page_resources(&[], &[(b"FR", f)]);
+    let res_id = doc.add_object(Object::Dictionary(res));
+    let res = res_of(&doc, res_id);
+    let err = rewrite_page(&doc, b"/FR Do", Some(res), 500.0, 100.0).expect_err("应回退");
+    assert!(err.contains("解压失败"), "回退原因应指明解压失败: {err}");
+}
+
+#[test]
+fn 词法错误截断回退() {
+    // 回归：next_item 对 EOF 与词法错误都返回 None，旧实现把处理前缀
+    // 当作成功输出、静默丢弃剩余操作
+    let (doc, _) = doc_with_font();
+    // 未闭合字符串
+    assert!(
+        rewrite_page(&doc, b"0 0 10 10 re f (abc", None, 500.0, 100.0).is_err(),
+        "未闭合字符串应回退"
+    );
+    // 畸形数值 1.2.3：parse_num 消费后 parse 失败
+    let err = rewrite_page(&doc, b"0 0 10 10 re f 1.2.3 2 2 re f", None, 500.0, 100.0)
+        .expect_err("应回退");
+    assert!(err.contains("词法错误"), "回退原因应指明词法错误: {err}");
+    // 孤立分隔符
+    assert!(
+        rewrite_page(&doc, b"{ 0 0 10 10 re f", None, 500.0, 100.0).is_err(),
+        "孤立分隔符应回退而非崩溃"
+    );
+}
+
+#[test]
+fn v_y右侧两点都平移() {
+    // v/y 各取 4 个操作数（两个点）：右侧子路径须两点都左移 cut
+    let (doc, _) = doc_with_font();
+    for op in ["v", "y"] {
+        let content = format!("610 0 m 620 0 630 0 {op} f");
+        let out = rewrite_page(&doc, content.as_bytes(), None, 500.0, 100.0)
+            .unwrap_or_else(|e| panic!("{op} 可重写: {e}"))
+            .content;
+        assert_ops(
+            &out,
+            &[
+                eo("m", vec![510.0, 0.0]),
+                eo(op, vec![520.0, 0.0, 530.0, 0.0]),
+                eo("f", vec![]),
+            ],
+            &format!("{op} 两点平移"),
+        );
+    }
 }
 
 #[test]

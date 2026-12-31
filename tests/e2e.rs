@@ -26,8 +26,8 @@ fn test_pdf() -> &'static Path {
 /// 对文档逐页执行空白检测（口径与 main.rs scan_page 一致），返回每页 gap
 fn page_gaps(doc: &Document) -> Vec<Option<(f32, f32)>> {
     doc.get_pages()
-        .iter()
-        .map(|(_, page_id)| {
+        .values()
+        .map(|page_id| {
             let page_dict = match doc.get_object(*page_id) {
                 Ok(Object::Dictionary(d)) => d,
                 _ => return None,
@@ -72,10 +72,7 @@ fn xobject_keys(doc: &Document, page_id: ObjectId) -> BTreeSet<Vec<u8>> {
 fn assert_fallback_content(doc: &Document, page_id: ObjectId, form_name: &[u8], cut: f32) {
     let content = doc.get_page_content(page_id);
     use pdf_crop_dual::{Item, Tok, Val};
-    let mut tk = Tok {
-        data: &content,
-        pos: 0,
-    };
+    let mut tk = Tok::new(&content);
     let mut dos = 0usize;
     let mut cms = 0usize;
     let mut cm_e: Option<f32> = None;
@@ -527,6 +524,56 @@ fn e2e_确定性_同输入两次运行输出逐字节一致() {
     let b2 = std::fs::read(&out2).expect("读取第二次输出失败");
     assert_eq!(b1.len(), b2.len(), "两次输出长度应一致");
     assert_eq!(b1, b2, "两次运行输出应逐字节一致");
+}
+
+#[test]
+fn e2e_cropbox为检测基准() {
+    // 回归：空白检测只用 MediaBox 中线时，CropBox 比 MediaBox 窄的页面
+    // 检测基准错位——本例墨迹 [501,600] 横跨 MediaBox 中线 504（判无空白），
+    // 但不横跨可见 CropBox 中线 500（应检测到空白 [434,499]）
+    let mut doc = Document::new();
+    let res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+    let content_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {},
+        b"72 0 360 10 re f 501 0 99 10 re f".to_vec(),
+    )));
+    let p1 = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Page",
+        "MediaBox" => vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(1008),
+            Object::Integer(661),
+        ],
+        "CropBox" => vec![
+            Object::Integer(100),
+            Object::Integer(0),
+            Object::Integer(900),
+            Object::Integer(661),
+        ],
+        "Resources" => Object::Reference(res_id),
+        "Contents" => Object::Reference(content_id),
+    }));
+    let pages_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![Object::Reference(p1)],
+        "Count" => 1,
+    }));
+    let catalog_id = doc.add_object(Object::Dictionary(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    }));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    let input = tmp_file("cropbox-basis.pdf");
+    doc.save(&input).expect("保存合成 PDF 失败");
+
+    let out = tmp_file("cropbox-basis-out.pdf");
+    let (code, stdout, stderr) = run_tool(&[input.to_str().unwrap(), out.to_str().unwrap(), "50"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stdout.contains("检测到中间空白"),
+        "应以 CropBox 中线检测到空白: {stdout}"
+    );
 }
 
 /// 扫描阶段剔除的页（页对象缺失等）不再只留一行 stderr：须合成 Skipped 条目

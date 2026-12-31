@@ -8,9 +8,31 @@ use lopdf::content::Operation;
 use lopdf::{Dictionary, Document, Object, StringFormat, dictionary};
 use pdf_crop_dual::{
     PageOutcome, PageOutcomeKind, Val, add_to_real, build_crop_content, build_form_stream,
-    build_summary, compute_cut, register_form_xobject, shift_path_op, update_page_boxes,
-    val_to_obj,
+    build_summary, compute_cut, parse_gap_width, register_form_xobject, shift_path_op,
+    update_page_boxes, val_to_obj,
 };
+
+// ===================== parse_gap_width / compute_cut 校验 =====================
+
+#[test]
+fn parse_gap_width正常与拒绝() {
+    assert_eq!(parse_gap_width("80").unwrap(), 80.0);
+    assert_eq!(parse_gap_width("12.5").unwrap(), 12.5);
+    // 回归：NaN/inf/负值/零/非数字须拒绝（NaN 经 f32::min 会退化为
+    // 最窄空白、inf 会静默收敛，负值只在 compute_cut 才报错）
+    for bad in ["NaN", "inf", "-inf", "-5", "0", "abc", ""] {
+        assert!(parse_gap_width(bad).is_err(), "输入 {bad:?} 应拒绝");
+    }
+}
+
+#[test]
+fn compute_cut拒绝非有限与非正宽度() {
+    let gaps = vec![Some((400.0, 550.0))];
+    assert!(compute_cut(&gaps, f32::NAN).is_err());
+    assert!(compute_cut(&gaps, f32::INFINITY).is_err());
+    assert!(compute_cut(&gaps, -10.0).is_err());
+    assert!(compute_cut(&gaps, 0.0).is_err());
+}
 
 // ===================== compute_cut =====================
 
@@ -272,6 +294,40 @@ fn register_form_xobject内联字典提取() {
 }
 
 #[test]
+fn register_form_xobject间接XObject保留既有条目() {
+    // 回归：/XObject 为间接引用时旧实现以 Dictionary::new() 兜底，
+    // 全部既有 XObject 条目丢失
+    let mut doc = Document::new();
+    let existing_xo_id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
+    let mut xo = dictionary! {};
+    xo.set("Im1", Object::Reference(existing_xo_id));
+    let xo_id = doc.add_object(Object::Dictionary(xo));
+    let res_id = doc.add_object(Object::Dictionary(dictionary! {
+        "XObject" => Object::Reference(xo_id),
+    }));
+    let form_id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
+    let (page_id, _) = page_tree(
+        &mut doc,
+        dictionary! { "Type" => "Page", "Resources" => Object::Reference(res_id) },
+        Dictionary::new(),
+    );
+    let page_dict = doc.get_object(page_id).unwrap().as_dict().unwrap().clone();
+    register_form_xobject(&mut doc, &page_dict, page_id, b"FormX1", form_id);
+    let res = doc.get_object(res_id).unwrap().as_dict().unwrap();
+    let xo = res.get(b"XObject").unwrap().as_dict().unwrap();
+    assert_eq!(xo.get(b"Im1").unwrap(), &Object::Reference(existing_xo_id));
+    assert_eq!(xo.get(b"FormX1").unwrap(), &Object::Reference(form_id));
+    // Resources 内 /XObject 归一为页本地字典（既有对象内容不受影响）
+    assert!(
+        doc.get_object(xo_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"Im1")
+    );
+}
+
+#[test]
 fn register_form_xobject缺失时新建() {
     let mut doc = Document::new();
     let form_id = doc.add_object(Object::Dictionary(dictionary! { "Type" => "XObject" }));
@@ -333,6 +389,76 @@ fn update_page_boxes替换并删除多余框() {
     assert!(!page.has(b"TrimBox"));
     assert!(!page.has(b"BleedBox"));
     assert!(!page.has(b"ArtBox"));
+}
+
+#[test]
+fn update_page_boxes继承CropBox收窄物化() {
+    // 回归：CropBox 从 Parent 继承时旧实现不处理，MediaBox 收窄后
+    // 继承框仍宽、阅读器按旧 CropBox 显示右部空白
+    let mut doc = Document::new();
+    let content_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+    let mb: Vec<Object> = vec![0.0.into(), 0.0.into(), 1008.0.into(), 661.5.into()];
+    let (page_id, _) = page_tree(
+        &mut doc,
+        dictionary! { "Type" => "Page", "MediaBox" => mb },
+        dictionary! {
+            "CropBox" => vec![
+                Object::Integer(36), Object::Integer(36),
+                Object::Integer(972), Object::Integer(625),
+            ],
+            "TrimBox" => vec![
+                Object::Integer(0), Object::Integer(0),
+                Object::Integer(1008), Object::Integer(661),
+            ],
+        },
+    );
+    update_page_boxes(
+        &mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0,
+    );
+    let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
+    let xs = |key: &[u8]| -> Vec<f32> {
+        page.get(key)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.as_float().ok())
+            .collect()
+    };
+    // CropBox 物化为页本地：x_max 钳制到新右缘 908，其余三边保留
+    assert_eq!(xs(b"CropBox"), vec![36.0, 36.0, 908.0, 625.0]);
+    // 继承 TrimBox 超出新右缘：物化收窄副本
+    assert_eq!(xs(b"TrimBox"), vec![0.0, 0.0, 908.0, 661.0]);
+    assert_eq!(xs(b"MediaBox"), vec![0.0, 0.0, 908.0, 661.5]);
+}
+
+#[test]
+fn update_page_boxes窄CropBox不撑宽() {
+    // 回归：页本地窄 CropBox 旧实现被撑回整幅 MediaBox
+    let mut doc = Document::new();
+    let content_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+    let (page_id, _) = page_tree(
+        &mut doc,
+        dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 1008.0.into(), 661.5.into()],
+            "CropBox" => vec![36.0.into(), 36.0.into(), 500.0.into(), 625.0.into()],
+        },
+        Dictionary::new(),
+    );
+    update_page_boxes(
+        &mut doc, page_id, content_id, 0.0, 0.0, 1008.0, 661.5, 100.0,
+    );
+    let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
+    let xs: Vec<f32> = page
+        .get(b"CropBox")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o.as_float().ok())
+        .collect();
+    assert_eq!(xs, vec![36.0, 36.0, 500.0, 625.0]);
 }
 
 #[test]

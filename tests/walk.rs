@@ -117,6 +117,54 @@ fn TJ数组缩进计入() {
 }
 
 #[test]
+fn 连续Tj文本矩阵前移() {
+    // 回归：显示后不推进文本矩阵时，同一行内第二个 Tj 仍锚定行首
+    // （A=5, B=10 @10pt）
+    let (doc, res_id) = doc_with_font();
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td (A) Tj (B) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
+    assert_eq!(iv, vec![(100.0, 105.0), (105.0, 115.0)]);
+}
+
+#[test]
+fn 连续TJ与Tj混排前移() {
+    let (doc, res_id) = doc_with_font();
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td [(A)] TJ (B) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
+    assert_eq!(iv, vec![(100.0, 105.0), (105.0, 115.0)]);
+}
+
+#[test]
+fn 纯空格显示前移文本矩阵() {
+    // 纯空格不计区间但仍推进：空格宽 5，B 应落在 100+5+5=110
+    let (doc, res_id) = doc_with_font();
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td (A) Tj ( ) Tj (B) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
+    assert_eq!(iv, vec![(100.0, 105.0), (110.0, 120.0)]);
+}
+
+#[test]
+fn 显示前移后Td仍以行首为基准() {
+    // Td 相对行首 tlm 而非当前字形位置：(A) 前移 5 后 Td(50) → 100+50=150
+    let (doc, res_id) = doc_with_font();
+    let iv = walk(
+        &doc,
+        "BT /F1 10 Tf 100 500 Td (A) Tj 50 0 Td (B) Tj ET",
+        Some(res_of(&doc, res_id)),
+    );
+    assert_eq!(iv, vec![(100.0, 105.0), (150.0, 160.0)]);
+}
+
+#[test]
 fn 纯空格显示不计墨迹() {
     // BabelDOC 翻译残影：右栏原点处的纯空格 show 串不参与墨迹区间统计，
     // 否则左栏 Form 的墨迹右缘被拉到右栏、空白检测误报「无清晰空白」
@@ -298,6 +346,16 @@ fn m累积多子路径共享终结() {
 }
 
 #[test]
+fn v_y曲线两点计入范围() {
+    // v/y 各取 4 个操作数（两个点），与 c 的 3 点不同
+    let (doc, _) = doc_with_font();
+    let iv = walk(&doc, "10 0 m 20 0 40 0 y S", None);
+    assert_eq!(iv, vec![(10.0, 40.0)]);
+    let iv = walk(&doc, "10 0 m 20 0 40 0 v S", None);
+    assert_eq!(iv, vec![(10.0, 40.0)]);
+}
+
+#[test]
 fn 曲线控制点计入范围() {
     let (doc, _) = doc_with_font();
     let iv = walk(&doc, "5 0 m 10 20 20 30 30 0 c f", None);
@@ -446,8 +504,9 @@ fn Image在ctm缩放下量测() {
 }
 
 #[test]
-fn 同一Form绘制两次只计一次() {
-    // seen_forms 固化口径：重复 Do 不重复量测（并集不变，但区间数减半）
+fn 同一Form绘制两次各计一次() {
+    // seen_forms 为递归栈集合（进入插入、退出移除）：同一 Form 重复 Do
+    // 逐次量测，区间数与绘制次数一致
     let mut doc = Document::new();
     let f = form_xobject(
         &mut doc,
@@ -459,12 +518,13 @@ fn 同一Form绘制两次只计一次() {
     let res = page_resources(&[], &[(b"Fl", f)]);
     let res_id = doc.add_object(Object::Dictionary(res));
     let iv = walk(&doc, "/Fl Do /Fl Do", Some(res_of(&doc, res_id)));
-    assert_eq!(iv, vec![(500.0, 510.0)]);
+    assert_eq!(iv, vec![(500.0, 510.0), (500.0, 510.0)]);
 }
 
 #[test]
-fn 同一Form不同位置第二次漏测() {
-    // 已知局限固化：第二次 Do（不同 cm 位置）被 seen_forms 阻断
+fn 同一Form不同位置两次都计入() {
+    // 回归：seen_forms 全局集合会阻断第二次 Do（不同 cm 位置漏测）；
+    // 栈语义下两次位置各自量测
     let mut doc = Document::new();
     let f = form_xobject(
         &mut doc,
@@ -480,7 +540,22 @@ fn 同一Form不同位置第二次漏测() {
         "q 1 0 0 1 200 0 cm /Fl Do Q /Fl Do",
         Some(res_of(&doc, res_id)),
     );
-    assert_eq!(iv, vec![(700.0, 710.0)]);
+    assert_eq!(iv, vec![(700.0, 710.0), (500.0, 510.0)]);
+}
+
+#[test]
+fn Form自引用不死循环() {
+    // Form 内容引用自身：栈集合在递归内阻断内层 Do，退出后移除；
+    // 外层墨迹计入、内层不重复量测
+    let mut doc = Document::new();
+    let f = form_xobject(&mut doc, b"0 0 10 10 re f q /F1 Do Q", None, None, None);
+    let res = page_resources(&[], &[(b"F1", f)]);
+    if let Ok(Object::Stream(st)) = doc.get_object_mut(f) {
+        st.dict.set("Resources", Object::Dictionary(res));
+    }
+    let res_id = doc.add_object(Object::Dictionary(page_resources(&[], &[(b"F1", f)])));
+    let iv = walk(&doc, "/F1 Do", Some(res_of(&doc, res_id)));
+    assert_eq!(iv, vec![(0.0, 10.0)]);
 }
 
 /// 构建 n 层 Form 链：F1 内 "/F2 Do" … Fn 内矩形（均无 Matrix/BBox），返回页面 resources 对象 id。

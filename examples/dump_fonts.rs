@@ -24,8 +24,8 @@ fn describe_fi(fi: &FontInfo) -> String {
         FontInfo::Simple { first, widths } => {
             format!("Simple{{first={first}, widths={}项}}", widths.len())
         }
-        FontInfo::Cid { widths, dw } => {
-            format!("Cid{{widths={}项, dw={dw}}}", widths.len())
+        FontInfo::Cid { ranges, dw } => {
+            format!("Cid{{ranges={}段, dw={dw}}}", ranges.len())
         }
         FontInfo::Unknown => "Unknown(1em 回退)".to_string(),
     }

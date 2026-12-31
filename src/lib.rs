@@ -3,7 +3,7 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 单个流解压后大小上限（防解压炸弹），沿用 lopdf 默认值；
 /// 超限的流解压失败，按既有的「跳过/原样通过」路径降级处理
@@ -12,38 +12,113 @@ const MAX_STREAM_DECOMPRESS: usize = lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE;
 /// Form 下探重写的最大嵌套层数（与 Walk 的 Form 递归深度上限一致）
 const MAX_FORM_DESCENT: usize = 8;
 
-/// 获取条目：优先页面字典，否则从父 Pages 节点继承；父节点非字典时报 ObjectNotFound
+/// 获取条目：优先页面字典，否则沿 `Parent` 链向上递归继承（多级页树均可）；
+/// 全部祖先都没有或 Parent 链成环时报 ObjectNotFound
 fn page_inherit<'a>(
     doc: &'a Document,
     page_dict: &'a Dictionary,
     page_id: ObjectId,
     key: &[u8],
 ) -> Result<&'a Object, lopdf::Error> {
-    page_dict.get(key).or_else(|_| {
-        if let Ok(Object::Reference(parent_id)) = page_dict.get(b"Parent") {
-            if let Ok(Object::Dictionary(parent_dict)) = doc.get_object(*parent_id) {
-                return parent_dict.get(key);
-            }
+    if let Ok(v) = page_dict.get(key) {
+        return Ok(v);
+    }
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut cur = page_dict.get(b"Parent").ok().and_then(|o| match o {
+        Object::Reference(id) => Some(*id),
+        _ => None,
+    });
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            break; // Parent 链成环，停止上溯
         }
-        Err(lopdf::Error::ObjectNotFound(page_id))
-    })
+        let parent = match doc.get_object(pid) {
+            Ok(Object::Dictionary(d)) => d,
+            _ => break,
+        };
+        if let Ok(v) = parent.get(key) {
+            return Ok(v);
+        }
+        cur = parent.get(b"Parent").ok().and_then(|o| match o {
+            Object::Reference(id) => Some(*id),
+            _ => None,
+        });
+    }
+    Err(lopdf::Error::ObjectNotFound(page_id))
 }
 
-/// 获取页面的 MediaBox
+/// 沿 `Parent` 链（不含页面字典本身）查找条目，`page_inherit` 的祖先专用版：
+/// 用于区分「页本地框」与「继承框」，写回时据此决定删除还是物化收窄副本
+fn ancestor_inherit<'a>(
+    doc: &'a Document,
+    page_dict: &'a Dictionary,
+    key: &[u8],
+) -> Option<&'a Object> {
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut cur = page_dict.get(b"Parent").ok().and_then(|o| match o {
+        Object::Reference(id) => Some(*id),
+        _ => None,
+    });
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            break;
+        }
+        let parent = match doc.get_object(pid) {
+            Ok(Object::Dictionary(d)) => d,
+            _ => break,
+        };
+        if let Ok(v) = parent.get(key) {
+            return Some(v);
+        }
+        cur = parent.get(b"Parent").ok().and_then(|o| match o {
+            Object::Reference(id) => Some(*id),
+            _ => None,
+        });
+    }
+    None
+}
+
+/// 解引用为数字（Reference → 目标；Integer/Real 兼容）
+fn deref_num(doc: &Document, o: &Object) -> Option<f32> {
+    doc.dereference(o).ok().and_then(|(_, r)| onum(r))
+}
+
+/// 解引用为数组（Reference → 目标数组）
+fn deref_array<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Vec<Object>> {
+    doc.dereference(o).ok().and_then(|(_, r)| r.as_array().ok())
+}
+
+/// 将页框条目（页本地或经 `Parent` 继承，Reference 元素亦解引用）读为
+/// `[x1, y1, x2, y2]`；条目缺失/非 4 元数值数组时返回 None
+pub fn get_page_box(
+    doc: &Document,
+    page_dict: &Dictionary,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<[f32; 4]> {
+    let obj = page_inherit(doc, page_dict, page_id, key).ok()?;
+    let arr = deref_array(doc, obj)?;
+    let vals: Vec<f32> = arr.iter().filter_map(|o| deref_num(doc, o)).collect();
+    let v: [f32; 4] = vals.try_into().ok()?;
+    Some(v)
+}
+
+/// 获取页面的 MediaBox（页本地或经 `Parent` 继承）
 pub fn get_mediabox(
     doc: &Document,
     page_dict: &Dictionary,
     page_id: ObjectId,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
     let obj = page_inherit(doc, page_dict, page_id, b"MediaBox")?;
-    let (_, resolved) = doc.dereference(obj)?;
-    let arr = resolved.as_array()?;
-
+    let arr =
+        deref_array(doc, obj).ok_or_else(|| "MediaBox 不是数组（或引用不可解）".to_string())?;
+    if arr.len() != 4 {
+        return Err(format!("MediaBox 长度应为 4，实际 {}", arr.len()).into());
+    }
     arr.iter()
         .map(|obj| {
             // as_float 同时兼容 Integer 和 Real（as_f32 只接受 Real）
-            obj.as_float()
-                .map_err(|e| format!("MediaBox 包含非数字值: {}", e).into())
+            deref_num(doc, obj).ok_or_else(|| format!("MediaBox 包含非数字值: {:?}", obj).into())
         })
         .collect()
 }
@@ -71,6 +146,43 @@ pub fn page_resources_dict<'a>(
             Object::Reference(id) => doc.get_object(*id).ok().and_then(|o2| o2.as_dict().ok()),
             _ => None,
         })
+}
+
+/// 解压内容流并校验：声明了 `/Filter` 但解码结果为空而原始字节非空时视为
+/// 解码失败——lopdf 的 zlib 解码对损坏输入容错返回 `Ok(空)`（先试 zlib 再
+/// 退 raw deflate），只看 `Err` 抓不住损坏流；合法的空流原始字节亦为空，
+/// 不会误判
+fn decompress_stream(st: &Stream) -> Option<Vec<u8>> {
+    let data = st
+        .decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
+        .ok()?;
+    if data.is_empty() && !st.content.is_empty() && st.dict.get(b"Filter").is_ok() {
+        return None;
+    }
+    Some(data)
+}
+
+/// 严格解码页面 Contents（数组/单引用均可）：每个流逐一解压，任一流缺失、
+/// 非流或解压失败即 Err——不像 `Document::get_page_content` 那样在解压失败时
+/// 静默回退为原始压缩字节（回退路径会把压缩字节当作 Form 内容封装、输出不可
+/// 渲染）。无 Contents 时返回空字节（空白页）。单流解压带
+/// `MAX_STREAM_DECOMPRESS` 上限防解压炸弹
+pub fn page_content_decoded(
+    doc: &Document,
+    page_id: ObjectId,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut out: Vec<u8> = Vec::new();
+    for id in doc.get_page_contents(page_id) {
+        let stream = doc
+            .get_object(id)?
+            .as_stream()
+            .map_err(|e| format!("页面内容对象 {:?} 不是流: {}", id, e))?;
+        let data =
+            decompress_stream(stream).ok_or_else(|| format!("页面内容流 {:?} 解压失败", id))?;
+        out.extend_from_slice(&data);
+        out.push(b'\n');
+    }
+    Ok(out)
 }
 
 /// Object 转 f32（兼容 Integer 和 Real）
@@ -102,53 +214,36 @@ fn sub_dict<'a>(doc: &'a Document, d: &'a Dictionary, key: &[u8]) -> Option<&'a 
     }
 }
 
-/// 查找 XObject：res→/XObject→name→对象；条目仅接受 Reference
+/// 查找 XObject：res→/XObject→name→对象。返回 (对象 ID, 对象)：间接引用条目
+/// 解引用并带 ID；内联字典/流条目无 ID（None）——调用方按子类型分别处理
+/// （Image 仅需字典即可量测；Form 需流本体与 ID 才能递归/下探）
 fn find_xobject<'a>(
     doc: &'a Document,
     res: &'a Dictionary,
     name: &[u8],
-) -> Option<(ObjectId, &'a Object)> {
+) -> Option<(Option<ObjectId>, &'a Object)> {
     let xo = sub_dict(doc, res, b"XObject")?;
     let entry = xo.get(name).ok()?;
-    let id = match entry {
-        Object::Reference(id) => *id,
-        _ => return None,
-    };
-    Some((id, doc.get_object(id).ok()?))
-}
-
-/// 统计某对象在全文档中被引用的次数（深度扫描所有对象值，深度上限 16 防环）。
-/// 单次查询的通用助手；下探守卫的批量查询请用 `DescendGuard`（一次构建、O(1)
-/// 查询，且含跨页可达性分析——引用计数挡不住「共享 Resources 字典」场景）
-pub fn count_references(doc: &Document, target: ObjectId) -> usize {
-    fn walk(o: &Object, target: ObjectId, depth: usize) -> usize {
-        if depth > 16 {
-            return 0;
-        }
-        match o {
-            Object::Reference(r) => usize::from(*r == target),
-            Object::Dictionary(d) => d.iter().map(|(_, v)| walk(v, target, depth + 1)).sum(),
-            Object::Array(a) => a.iter().map(|v| walk(v, target, depth + 1)).sum(),
-            Object::Stream(s) => s.dict.iter().map(|(_, v)| walk(v, target, depth + 1)).sum(),
-            _ => 0,
-        }
+    match entry {
+        Object::Reference(id) => Some((Some(*id), doc.get_object(*id).ok()?)),
+        Object::Dictionary(_) | Object::Stream(_) => Some((None, entry)),
+        _ => None,
     }
-    doc.objects.values().map(|o| walk(o, target, 0)).sum()
 }
 
 /// 下探安全守卫数据：全文档引用计数 + 逐页 Resources 可达计数。
 ///
-/// 旧实现在 `descend_form` 中对下探链每个 Form 各跑一次 `count_references`
-/// （全量深扫 doc.objects），守卫成本 O(链长 × 全文档对象数)，对「每页都
-/// 系统性下探」的文档急剧劣化；且引用计数只回答「被引用几次」，回答不了
-/// 「其他页面能否也到达它」——Form 仅被一个被多页共享（或经 /Pages 继承）
-/// 的 Resources 字典引用时计数仍为 1，守卫放行，就地重写会污染其他页面。
+/// 旧实现在 `descend_form` 中对下探链每个 Form 各跑一次全文档深扫引用计数，
+/// 守卫成本 O(链长 × 全文档对象数)，对「每页都系统性下探」的文档急剧劣化；
+/// 且引用计数只回答「被引用几次」，回答不了「其他页面能否也到达它」——Form
+/// 仅被一个被多页共享（或经 /Pages 继承）的 Resources 字典引用时计数仍为 1，
+/// 守卫放行，就地重写会污染其他页面。
 ///
 /// `DescendGuard` 构建时一次完成两项分析：
 /// - `ref_counts`：深扫全部对象，统计每个对象的 Reference 出现次数
-///   （深度上限 16 防环，与 `count_references` 口径一致）
+///   （深度上限 64 防环）
 /// - `reach_pages`：对每页沿有效 Resources 树（含 /Pages 继承）收集可达
-///   对象 ID 集合（递归进入带自身 /Resources 的嵌套 Form，深度上限 16），
+///   对象 ID 集合（递归进入带自身 /Resources 的嵌套 Form，深度上限 64），
 ///   统计每个对象「可达它的页面数」。可达页面数 = 1 的 Form 仅被该页渲染，
 ///   就地重写才不会波及其他页面
 ///
@@ -200,9 +295,9 @@ impl DescendGuard {
     }
 }
 
-/// 引用计数深扫：每遇到一个 Object::Reference 计数 +1（深度上限 16 防环）
+/// 引用计数深扫：每遇到一个 Object::Reference 计数 +1（深度上限 64 防环）
 fn count_walk(o: &Object, counts: &mut HashMap<ObjectId, usize>, depth: usize) {
-    if depth > 16 {
+    if depth > 64 {
         return;
     }
     match o {
@@ -219,11 +314,11 @@ fn count_walk(o: &Object, counts: &mut HashMap<ObjectId, usize>, depth: usize) {
 
 /// 收集 Resources 树可达的对象 ID：/XObject 条目逐一记入，目标为 Form（带
 /// 自身 /Resources）时递归其 Resources 子树。`reach` 兼作 visited 集（防环、
-/// 防重复展开）；深度上限 16 与引用计数口径一致，防病理深嵌套爆栈。
+/// 防重复展开）；深度上限 64 与引用计数口径一致，防病理深嵌套爆栈。
 /// 注意这是过近似（同一 Form 经不同调用点可能继承不同 Resources，此处取并集）
 /// ——对守卫而言过近似是安全方向（宁可多回退）
 fn collect_reach(doc: &Document, res: &Dictionary, reach: &mut HashSet<ObjectId>, depth: usize) {
-    if depth > 16 {
+    if depth > 64 {
         return;
     }
     let xo: &Dictionary = match res.get(b"XObject") {
@@ -285,6 +380,8 @@ impl Mat {
     }
 
     /// 先应用 m1 再应用 m2（p·m1·m2）
+    // 静态方法形式全代码共用（不改运算符语义），保留 mul 命名
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(m1: Mat, m2: Mat) -> Mat {
         Mat::of(
             m1.a * m2.a + m1.b * m2.c,
@@ -325,10 +422,21 @@ pub fn clip_intervals_to_bbox(intervals: &mut Vec<(f32, f32)>, mark: usize, bx0:
     intervals.extend(kept);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FontInfo {
-    Simple { first: i64, widths: Vec<f32> },
-    Cid { widths: HashMap<u16, f32>, dw: f32 },
+    Simple {
+        first: i64,
+        widths: Vec<f32>,
+    },
+    /// CID 字体宽度：规范化区间表（按 lo 升序、互不重叠、相邻等宽已合并）。
+    /// 构建时按 PDF「后者覆盖前者」合并重叠区间，`glyph_width` 二分查找。
+    /// 区间表长度受 /W 数组元素数界定（~千级），不按 CID 展开：全 CID 空间
+    /// 区间（如 `0 65535 1000`）逐 CID 展开成哈希表时单次构建达数万次插入，
+    /// 子缓存丢失反复重建会拖垮全书处理（homlp 曾 6.6s，区间表后 ~1s）
+    Cid {
+        ranges: Vec<(u16, u16, f32)>,
+        dw: f32,
+    },
     Unknown,
 }
 
@@ -342,7 +450,15 @@ pub fn glyph_width(font: &FontInfo, code: u32) -> f32 {
                 1000.0
             }
         }
-        FontInfo::Cid { widths, dw } => widths.get(&(code as u16)).copied().unwrap_or(*dw),
+        FontInfo::Cid { ranges, dw } => {
+            let code = code as u16;
+            // 第一个 lo > code 的位置；前一段若覆盖 code 即命中
+            let i = ranges.partition_point(|&(lo, _, _)| lo <= code);
+            match i.checked_sub(1).and_then(|j| ranges.get(j)) {
+                Some(&(lo, hi, w)) if (lo..=hi).contains(&code) => w,
+                _ => *dw,
+            }
+        }
         FontInfo::Unknown => 1000.0,
     }
 }
@@ -353,22 +469,28 @@ pub fn glyph_width(font: &FontInfo, code: u32) -> f32 {
 /// 消费——不能只挑出其中的数组子元素单独解析：在 `1 [300] 3 [711] ...` 这种
 /// 规范扁平形式下，前置 CID 数字会被丢掉、宽度数组又被误当 `[c w]` 对（ahdual.pdf
 /// 的 DTVEUG 字体教训：宽度一个都没解析出来，全部字形按 1em 回退，左栏墨迹右缘
-/// 被严重高估、经 Form BBox 截断后落在 540，真实空白带 ~199pt 被误判为 68pt）
-pub fn parse_w_array(arr: &[Object], widths: &mut HashMap<u16, f32>) {
+/// 被严重高估、经 Form BBox 截断后落在 540，真实空白带 ~199pt 被误判为 68pt）。
+/// 返回原始区间条目（文件顺序、未规范化）：`c [...]` 形式每个元素生成一条单
+/// CID 区间，`c1 c2 w` 生成一条 [lo, hi] 区间；畸形即停，不跳过中间错误。
+/// 数组、宽度子数组与元素均可为间接引用（逐元素解引用后解析，不克隆
+/// 整表——巨型显式数组如 31k 元素克隆一次代价不菲）
+pub fn parse_w_array(doc: &Document, arr: &[Object]) -> Vec<(u16, u16, f32)> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < arr.len() {
-        let Some(c1) = onum(&arr[i]) else { break };
+        let Some(c1) = deref_num(doc, &arr[i]) else {
+            break;
+        };
         if i + 1 >= arr.len() {
             break;
         }
-        if let Ok(wvals) = arr[i + 1].as_array() {
+        if let Some(wvals) = deref_array(doc, &arr[i + 1]) {
             // 形式 c [w1 w2 ...]：从 c 起的连续 CID
-            for (k, w) in wvals
-                .iter()
-                .enumerate()
-                .filter_map(|(k, o)| onum(o).map(|w| (k, w)))
-            {
-                widths.insert((c1 as u16).wrapping_add(k as u16), w);
+            for (k, o) in wvals.iter().enumerate() {
+                if let Some(w) = deref_num(doc, o) {
+                    let cid = (c1 as u16).wrapping_add(k as u16);
+                    out.push((cid, cid, w));
+                }
             }
             i += 2;
         } else {
@@ -376,21 +498,95 @@ pub fn parse_w_array(arr: &[Object], widths: &mut HashMap<u16, f32>) {
             if i + 2 >= arr.len() {
                 break;
             }
-            let (Some(c2), Some(w)) = (onum(&arr[i + 1]), onum(&arr[i + 2])) else {
+            let (Some(c2), Some(w)) = (deref_num(doc, &arr[i + 1]), deref_num(doc, &arr[i + 2]))
+            else {
                 break;
             };
             let (lo, hi) = (c1.min(c2) as u16, c1.max(c2) as u16);
-            for c in lo..=hi {
-                widths.insert(c, w);
-            }
+            out.push((lo, hi, w));
             i += 3;
         }
     }
+    out
 }
 
-/// 取数组前 count 个数值元素
-fn nums_at(a: &[Object], count: usize) -> Option<Vec<f32>> {
-    (0..count).map(|i| a.get(i).and_then(onum)).collect()
+/// 将原始区间条目规范化为按 lo 升序、互不重叠、相邻等宽已合并的区间表。
+/// 重叠时文件顺序靠后的条目覆盖靠前的（PDF /W 语义）。以 lo 与 hi+1 为
+/// 事件位置扫描 CID 空间：激活集用按文件序号取最大的堆维护（失效条目
+/// 惰性弹出），相邻事件位置之间激活集恒定、胜者唯一，O(n log n)——
+/// 巨型显式数组（如 `c [31058 个宽度]`）下避免断点×条目的二次扫描
+fn normalize_ranges(raw: Vec<(u16, u16, f32)>) -> Vec<(u16, u16, f32)> {
+    use std::collections::BinaryHeap;
+    let raw: Vec<(u16, u16, f32)> = raw.into_iter().filter(|&(lo, hi, _)| lo <= hi).collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // 激活事件：(位置 lo, 序号, hi)；hi+1 处条目失效由扫描时的惰性
+    // 清理处理，失效位置仍须作为段边界，故以 (lo, hi+1) 两个位置集合驱动
+    let mut starts: Vec<(u32, usize, u32)> = raw
+        .iter()
+        .enumerate()
+        .map(|(idx, &(lo, hi, _))| (lo as u32, idx, hi as u32))
+        .collect();
+    starts.sort_by_key(|&(pos, idx, _)| (pos, idx));
+    let mut ends: Vec<u32> = raw.iter().map(|&(_, hi, _)| hi as u32 + 1).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    // 激活集：按 (序号, hi) 取最大序号者为胜者（宽度按序号回查 raw）；
+    // 失效条目（hi < 当前位置）惰性弹出——堆顶有效时即为胜者，无需扫描
+    // 堆内其他元素
+    let mut active: BinaryHeap<(usize, u32)> = BinaryHeap::new();
+    let mut out: Vec<(u16, u16, f32)> = Vec::new();
+    let mut si = 0usize;
+    let mut ei = 0usize;
+    loop {
+        // Option::min 中 None < Some(_)，须显式取「首个已定义位置」
+        let pos = match (starts.get(si).map(|e| e.0), ends.get(ei).copied()) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        // 先清理失效条目，再激活本位置条目：[pos, 下一位置) 段内激活集恒定
+        while let Some(&(_, hi)) = active.peek() {
+            if hi < pos {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        while si < starts.len() && starts[si].0 == pos {
+            let (_, idx, hi) = starts[si];
+            active.push((idx, hi));
+            si += 1;
+        }
+        while ei < ends.len() && ends[ei] == pos {
+            ei += 1;
+        }
+        let Some(&(idx, _)) = active.peek() else {
+            continue;
+        };
+        let w = raw[idx].2;
+        let next_pos = match (starts.get(si).map(|e| e.0), ends.get(ei).copied()) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => pos + 1,
+        };
+        if next_pos <= pos {
+            continue; // 防御：无进展（正常不会发生）
+        }
+        let seg = (pos as u16, (next_pos - 1) as u16, w);
+        if let Some(last) = out.last_mut()
+            && last.2 == w
+            && last.1 as u32 + 1 == pos
+        {
+            last.1 = seg.1;
+            continue;
+        }
+        out.push(seg);
+    }
+    out
 }
 
 /// DescendantFonts 数组 → 首个 CIDFont 字典（两跳 deref）
@@ -407,19 +603,20 @@ pub fn descendant_cid_font<'a>(doc: &'a Document, d: &'a Dictionary) -> Option<&
     }
 }
 
-/// Type0/Type0C 复合字体宽度信息；缺 DescendantFonts 时返回空 Cid
+/// Type0/Type0C 复合字体宽度信息；缺 DescendantFonts 时返回空 Cid。
+/// `/DW`、`/W` 与 `/W` 内嵌的宽度数组元素均可为间接引用（解引用后解析）
 pub fn build_cid_font_info<'a>(doc: &'a Document, d: &'a Dictionary) -> FontInfo {
-    let mut widths: HashMap<u16, f32> = HashMap::new();
+    let mut ranges: Vec<(u16, u16, f32)> = Vec::new();
     let mut dw = 1000.0f32;
     if let Some(cd) = descendant_cid_font(doc, d) {
-        if let Some(v) = cd.get(b"DW").ok().and_then(onum) {
+        if let Some(v) = cd.get(b"DW").ok().and_then(|o| deref_num(doc, o)) {
             dw = v;
         }
-        if let Ok(w) = cd.get(b"W").and_then(|o| o.as_array()) {
-            parse_w_array(w, &mut widths);
+        if let Some(w) = cd.get(b"W").ok().and_then(|o| deref_array(doc, o)) {
+            ranges = normalize_ranges(parse_w_array(doc, w));
         }
     }
-    FontInfo::Cid { widths, dw }
+    FontInfo::Cid { ranges, dw }
 }
 
 pub fn build_font_info<'a>(doc: &'a Document, d: &'a Dictionary) -> FontInfo {
@@ -427,17 +624,18 @@ pub fn build_font_info<'a>(doc: &'a Document, d: &'a Dictionary) -> FontInfo {
     match subtype {
         Some(s) if s == b"Type0" || s == b"Type0C" => build_cid_font_info(doc, d),
         _ => {
+            // FirstChar / Widths 及其元素均可为间接引用
             let first = d
                 .get(b"FirstChar")
                 .ok()
-                .and_then(|o| onum(o))
+                .and_then(|o| deref_num(doc, o))
                 .map(|v| v as i64)
                 .unwrap_or(0);
             let widths: Vec<f32> = d
                 .get(b"Widths")
                 .ok()
-                .and_then(|o| o.as_array().ok())
-                .map(|a| a.iter().filter_map(onum).collect())
+                .and_then(|o| deref_array(doc, o))
+                .map(|a| a.iter().filter_map(|o| deref_num(doc, o)).collect())
                 .unwrap_or_default();
             if widths.is_empty() {
                 FontInfo::Unknown
@@ -448,29 +646,68 @@ pub fn build_font_info<'a>(doc: &'a Document, d: &'a Dictionary) -> FontInfo {
     }
 }
 
-/// 在 Resources 的 /Font 子字典中按名查找字体对象 id（条目须为间接引用）
-fn font_object_id(doc: &Document, res: Option<&Dictionary>, name: &[u8]) -> Option<ObjectId> {
-    let res = res?;
-    let fonts = sub_dict(doc, res, b"Font")?;
-    match fonts.get(name).ok()? {
-        Object::Reference(id) => Some(*id),
-        _ => None,
+/// 文档级共享字体缓存：字体解析是「doc + 对象 ID」的纯函数，结果可跨页
+/// 复用。并行扫描/规划阶段经 `Arc` 共享，`Mutex` 只在本地缓存未命中时
+/// 短暂持有（构建在锁外完成、回填时再加锁）——避免每页每个 Walk 从零
+/// 重建字体（homlp 875 页共享 1718 个字体，逐页重建曾占处理耗时大头）
+#[derive(Default)]
+pub struct SharedFonts {
+    cache: Mutex<HashMap<ObjectId, Arc<FontInfo>>>,
+}
+
+impl SharedFonts {
+    pub fn new() -> Self {
+        SharedFonts {
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, id: ObjectId) -> Option<Arc<FontInfo>> {
+        self.cache.lock().ok()?.get(&id).cloned()
+    }
+
+    fn insert(&self, id: ObjectId, info: Arc<FontInfo>) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.entry(id).or_insert(info);
+        }
     }
 }
 
-/// 解析字体名：查 /Font 子字典，FontInfo 缺失时构建并入缓存；成功返回字体 id
-pub fn resolve_font_id(
+/// 解析字体名：查 /Font 子字典。间接引用条目查本地缓存，未命中再查共享
+/// 缓存（`shared` 为 None 时仅本地），仍未命中才构建并回填两级缓存；
+/// 内联字典条目直接构建（无对象 ID 可缓存）。失败（无 Resources / 条目
+/// 缺失 / 对象不可读）返回 None。缓存与当前字体均以 `Arc<FontInfo>`
+/// 共享：`Tf` 命中与 q/Q、Form 子遍的字体传递都只做指针拷贝
+pub fn resolve_font(
     doc: &Document,
     res: Option<&Dictionary>,
     name: &[u8],
-    fonts: &mut HashMap<ObjectId, FontInfo>,
-) -> Option<ObjectId> {
-    let id = font_object_id(doc, res, name)?;
-    if !fonts.contains_key(&id) {
-        let d = doc.get_object(id).ok().and_then(obj_dict)?;
-        fonts.insert(id, build_font_info(doc, d));
+    fonts: &mut HashMap<ObjectId, Arc<FontInfo>>,
+    shared: Option<&SharedFonts>,
+) -> Option<Arc<FontInfo>> {
+    let entry = sub_dict(doc, res?, b"Font")?.get(name).ok()?;
+    match entry {
+        Object::Reference(id) => {
+            if let Some(info) = fonts.get(id) {
+                return Some(info.clone());
+            }
+            if let Some(shared) = shared
+                && let Some(info) = shared.get(*id)
+            {
+                fonts.insert(*id, info.clone());
+                return Some(info);
+            }
+            let d = doc.get_object(*id).ok().and_then(obj_dict)?;
+            let info = Arc::new(build_font_info(doc, d));
+            fonts.insert(*id, info.clone());
+            if let Some(shared) = shared {
+                shared.insert(*id, info.clone());
+            }
+            Some(info)
+        }
+        Object::Dictionary(d) => Some(Arc::new(build_font_info(doc, d))),
+        _ => None,
     }
-    Some(id)
 }
 
 // ===================== 内容流词法分析 =====================
@@ -509,9 +746,20 @@ fn is_delim(b: u8) -> bool {
 pub struct Tok<'a> {
     pub data: &'a [u8],
     pub pos: usize,
+    /// 是否曾遇到词法错误（未闭合字符串/畸形数值/孤立分隔符等）。`next_item`
+    /// 遇错返回 `None`（与 EOF 不可区分），调用方须查此标记区分「正常结束」
+    /// 与「截断」——重写器据此回退而非静默丢弃剩余操作
+    pub error: bool,
 }
 
 impl<'a> Tok<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Tok {
+            data,
+            pos: 0,
+            error: false,
+        }
+    }
     pub fn skip_ws_comments(&mut self) {
         loop {
             while self.pos < self.data.len() && is_ws(self.data[self.pos]) {
@@ -722,7 +970,11 @@ impl<'a> Tok<'a> {
         Some(out)
     }
 
-    /// 解析单个值；裸词返回 Word，字典整体跳过
+    /// 解析单个值；裸词返回 Word，字典整体跳过。
+    /// 孤立分隔符（`{`/`}`/`)`/`]`/`>` 等）与空名称返回 Err：`read_word` 在
+    /// 分隔符处不推进位置，返回空 Word 会让 `next_item` 无进度递归直至栈
+    /// 溢出、数组/字典跳过循环死循环——一律以 Err 截断（调用方据 `error`
+    /// 标记回退/停止）
     pub fn parse_val(&mut self) -> Parsed {
         self.skip_ws_comments();
         let b = match self.peek() {
@@ -732,7 +984,10 @@ impl<'a> Tok<'a> {
         match b {
             b'/' => {
                 self.pos += 1;
-                Parsed::Val(Val::Name(self.parse_name()))
+                match self.parse_name() {
+                    n if !n.is_empty() => Parsed::Val(Val::Name(n)),
+                    _ => Parsed::Err,
+                }
             }
             b'(' => match self.parse_lit_string() {
                 Some(s) => Parsed::Val(Val::Str(s)),
@@ -761,7 +1016,10 @@ impl<'a> Tok<'a> {
                 Some(n) => Parsed::Val(Val::Num(n)),
                 None => Parsed::Err,
             },
-            _ => Parsed::Word(self.read_word()),
+            _ => match self.read_word() {
+                w if !w.is_empty() => Parsed::Word(w),
+                _ => Parsed::Err,
+            },
         }
     }
 
@@ -799,12 +1057,16 @@ impl<'a> Tok<'a> {
                 }
                 _ => {}
             }
-            // 读取键（名称或裸词）
+            // 读取键（名称或裸词）；键未推进位置（孤立分隔符）视为畸形字典
+            let start = self.pos;
             if self.peek() == Some(b'/') {
                 self.pos += 1;
                 self.parse_name();
             } else {
                 self.read_word();
+            }
+            if self.pos == start {
+                return false;
             }
             if !self.skip_value() {
                 return false;
@@ -849,13 +1111,14 @@ impl<'a> Tok<'a> {
                 let _ = self.parse_num();
                 // 对象引用 "1 0 R"
                 self.skip_ws_comments();
-                if let Some(b) = self.peek() {
-                    if b.is_ascii_digit() || b == b'+' || b == b'-' || b == b'.' {
-                        let _ = self.parse_num();
-                        self.skip_ws_comments();
-                        if self.peek().map_or(false, |b| !is_ws(b) && !is_delim(b)) {
-                            self.read_word();
-                        }
+                if self
+                    .peek()
+                    .is_some_and(|b| b.is_ascii_digit() || b == b'+' || b == b'-' || b == b'.')
+                {
+                    let _ = self.parse_num();
+                    self.skip_ws_comments();
+                    if self.peek().is_some_and(|b| !is_ws(b) && !is_delim(b)) {
+                        self.read_word();
                     }
                 }
             }
@@ -864,7 +1127,10 @@ impl<'a> Tok<'a> {
                 self.parse_name();
             }
             Some(_) => {
-                self.read_word();
+                // 分隔符处 read_word 返回空且不推进位置：消费一字节保证进度
+                if self.read_word().is_empty() {
+                    self.pos += 1;
+                }
             }
             None => return false,
         }
@@ -872,14 +1138,24 @@ impl<'a> Tok<'a> {
     }
 
     pub fn next_item(&mut self) -> Option<Item> {
+        // 先判 EOF：parse_val 对 EOF 也返回 Err，须在此区分「正常结束」
+        self.skip_ws_comments();
+        self.peek()?;
         match self.parse_val() {
             Parsed::Val(v) => Some(Item::Val(v)),
             Parsed::Word(w) if !w.is_empty() => {
                 Some(Item::Op(String::from_utf8_lossy(&w).into_owned()))
             }
-            Parsed::Word(_) => self.next_item(),
+            // parse_val 已保证 Word 非空；此处仅作防御（空 Word 不递归）
+            Parsed::Word(_) => {
+                self.error = true;
+                None
+            }
             Parsed::DictSkipped => self.next_item(),
-            Parsed::Err => None,
+            Parsed::Err => {
+                self.error = true;
+                None
+            }
         }
     }
 
@@ -934,12 +1210,16 @@ impl<'a> Tok<'a> {
                 }
                 _ => {}
             }
+            let start = self.pos;
             let key = if self.peek() == Some(b'/') {
                 self.pos += 1;
                 self.parse_name()
             } else {
                 self.read_word()
             };
+            if self.pos == start {
+                return None; // 键未推进位置（孤立分隔符），畸形字典
+            }
             self.skip_ws_comments();
             if key == b"Length" {
                 if let Parsed::Val(Val::Num(n)) = self.parse_val() {
@@ -1049,15 +1329,27 @@ pub struct Walk<'a> {
     tz: f32,
     tl: f32,
     in_text: bool,
+    // tlm = 行矩阵（行首位置，Td/Tm/T* 的基准）；tm = 当前文本矩阵（显示后
+    // 沿行方向前移）。二者分离是 PDF 语义：Td 以行首为基准而非当前字形位置
     tlm: Mat,
-    font: Option<ObjectId>,
-    fonts: HashMap<ObjectId, FontInfo>,
+    tm: Mat,
+    font: Option<Arc<FontInfo>>,
+    fonts: HashMap<ObjectId, Arc<FontInfo>>,
+    /// 文档级共享字体缓存（None 时仅本地缓存）；子 Walk 继承父级
+    shared: Option<Arc<SharedFonts>>,
     path: Vec<(f32, f32)>,
+    // 当前递归栈中的 Form 集合（进入插入、退出移除）：防环与重复绘制
+    // 各自量测兼得——同一 Form 在不同位置多次 Do 须逐次量测
     seen_forms: HashSet<ObjectId>,
 }
 
 impl<'a> Walk<'a> {
     pub fn new(doc: &'a Document) -> Self {
+        Self::with_shared(doc, None)
+    }
+
+    /// 携带共享字体缓存的构造（CLI 并行阶段使用，跨页复用字体解析结果）
+    pub fn with_shared(doc: &'a Document, shared: Option<Arc<SharedFonts>>) -> Self {
         Walk {
             doc,
             intervals: Vec::new(),
@@ -1071,15 +1363,17 @@ impl<'a> Walk<'a> {
             tl: 0.0,
             in_text: false,
             tlm: Mat::I,
+            tm: Mat::I,
             font: None,
             fonts: HashMap::new(),
+            shared,
             path: Vec::new(),
             seen_forms: HashSet::new(),
         }
     }
 
     pub fn walk(&mut self, data: &[u8], resources: Option<&'a Dictionary>, depth: usize) {
-        let mut tk = Tok { data, pos: 0 };
+        let mut tk = Tok::new(data);
         let mut operands: Vec<Val> = Vec::new();
         loop {
             match tk.next_item() {
@@ -1219,6 +1513,7 @@ impl<'a> Walk<'a> {
             "BT" => {
                 self.in_text = true;
                 self.tlm = Mat::I;
+                self.tm = Mat::I;
             }
             "ET" => self.in_text = false,
             "Tm" | "Td" | "TD" | "T*" => self.exec_text_move(op, args),
@@ -1238,7 +1533,9 @@ impl<'a> Walk<'a> {
     }
 
     /// 文本定位：Tm 绝对设置；Td/TD/T* 相对移动（偏移在文本空间，
-    /// 经行矩阵线性部分缩放，与重写器同口径）
+    /// 经行矩阵线性部分缩放，与重写器同口径）。定位操作同时重置行首
+    /// `tlm` 与当前 `tm`——显示前移只动 `tm`，故连续显示不影响下一次
+    /// Td 的基准
     fn exec_text_move(&mut self, op: &str, args: &[Val]) {
         if !self.in_text {
             return;
@@ -1254,6 +1551,7 @@ impl<'a> Walk<'a> {
                     Self::num(args, 5),
                 ) {
                     self.tlm = Mat::of(a, b, c, d, e, f);
+                    self.tm = self.tlm;
                 }
             }
             "Td" | "TD" => {
@@ -1262,9 +1560,13 @@ impl<'a> Walk<'a> {
                         self.tl = -ty;
                     }
                     self.tlm = Mat::mul(Mat::translate(tx, ty), self.tlm);
+                    self.tm = self.tlm;
                 }
             }
-            "T*" => self.tlm = Mat::mul(Mat::translate(0.0, -self.tl), self.tlm),
+            "T*" => {
+                self.tlm = Mat::mul(Mat::translate(0.0, -self.tl), self.tlm);
+                self.tm = self.tlm;
+            }
             _ => {}
         }
     }
@@ -1282,10 +1584,12 @@ impl<'a> Walk<'a> {
             }
             "TJ" => {
                 if let Some(Val::Arr(items)) = args.last() {
-                    // 纯空格 TJ 无墨迹：不推区间（口径见 space_only）
+                    let adv = self.tj_advance(items);
+                    // 纯空格 TJ 无墨迹：不推区间，但文本矩阵照常前移
                     if !space_only(args) {
-                        self.text_emit(self.tj_advance(items));
+                        self.text_emit(adv);
                     }
+                    self.advance_tm(adv);
                 }
             }
             "'" => {
@@ -1306,7 +1610,7 @@ impl<'a> Walk<'a> {
 
     /// 当前字体信息
     fn font_info(&self) -> Option<&FontInfo> {
-        self.font.and_then(|id| self.fonts.get(&id))
+        self.font.as_deref()
     }
 
     /// TJ 数组的总 advance（口径见 tj_advance 自由函数）
@@ -1314,15 +1618,23 @@ impl<'a> Walk<'a> {
         tj_advance(self.font_info(), items, self.tfs, self.tw, self.tc, self.tz)
     }
 
-    /// 移到下一行行首并显示字符串（' 与 " 共享）
+    /// 移到下一行行首并显示字符串（' 与 " 共享）：行首与当前矩阵一同
+    /// 换行，再由 text_show 显示并前移
     fn text_next_line_show(&mut self, s: &[u8]) {
         self.tlm = Mat::mul(Mat::translate(0.0, -self.tl), self.tlm);
+        self.tm = self.tlm;
         self.text_show(s);
     }
 
     fn resolve_font(&mut self, name: &[u8], resources: Option<&'a Dictionary>) {
-        if let Some(id) = resolve_font_id(self.doc, resources, name, &mut self.fonts) {
-            self.font = Some(id);
+        if let Some(info) = resolve_font(
+            self.doc,
+            resources,
+            name,
+            &mut self.fonts,
+            self.shared.as_deref(),
+        ) {
+            self.font = Some(info);
         }
     }
 
@@ -1332,29 +1644,36 @@ impl<'a> Walk<'a> {
     }
 
     fn text_show(&mut self, s: &[u8]) {
-        // 纯空格串无墨迹：不推区间（Tj 与 '、" 共用；口径见 space_only）
-        if str_is_spaces(s) {
-            return;
+        let adv = self.string_advance(s);
+        // 纯空格串无墨迹：不推区间（Tj 与 '、" 共用；口径见 space_only），
+        // 但文本矩阵照常前移——否则同一行内连续显示会全部锚定在行首
+        if !str_is_spaces(s) {
+            self.text_emit(adv);
         }
-        self.text_emit(self.string_advance(s));
+        self.advance_tm(adv);
     }
 
+    /// 当前文本矩阵 `tm` 经 CTM 投影后推区间（显示操作专用）
     fn text_emit(&mut self, adv: f32) {
-        let ptm = Mat::mul(self.tlm, self.ctm);
+        let ptm = Mat::mul(self.tm, self.ctm);
         let x0 = ptm.e;
         let x1 = x0 + adv * ptm.a;
         self.intervals.push((x0.min(x1), x0.max(x1)));
     }
 
-    fn matrix_of(d: &Dictionary, key: &[u8]) -> Option<Mat> {
-        d.get(key)
-            .ok()
-            .and_then(|o| o.as_array().ok())
-            .and_then(|a| nums_at(a, 6))
-            .and_then(|v| {
-                let v: [f32; 6] = v.try_into().ok()?;
-                Some(Mat::of(v[0], v[1], v[2], v[3], v[4], v[5]))
-            })
+    /// 显示后沿行方向前移当前文本矩阵（不影响行首 `tlm`）
+    fn advance_tm(&mut self, adv: f32) {
+        if adv != 0.0 {
+            self.tm = Mat::mul(Mat::translate(adv, 0.0), self.tm);
+        }
+    }
+
+    /// 矩阵条目（可为间接引用数组）→ Mat
+    fn matrix_of(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<Mat> {
+        let a = deref_array(doc, d.get(key).ok()?)?;
+        let vals: Vec<f32> = a.iter().take(6).filter_map(|o| deref_num(doc, o)).collect();
+        let v: [f32; 6] = vals.try_into().ok()?;
+        Some(Mat::of(v[0], v[1], v[2], v[3], v[4], v[5]))
     }
 
     fn draw_xobject(&mut self, name: &[u8], resources: Option<&'a Dictionary>, depth: usize) {
@@ -1372,7 +1691,12 @@ impl<'a> Walk<'a> {
         };
         let subtype = d.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
         match subtype {
-            Some(s) if s == b"Form" => self.walk_form(id, obj, d, resources, depth),
+            // Form 需流本体与 ID（环检测/递归）；内联字典无流可走
+            Some(s) if s == b"Form" => {
+                if let Some(id) = id {
+                    self.walk_form(id, obj, d, resources, depth);
+                }
+            }
             Some(s) if s == b"Image" => self.emit_image_extent(d),
             _ => {}
         }
@@ -1390,31 +1714,42 @@ impl<'a> Walk<'a> {
         caller_res: Option<&'a Dictionary>,
         depth: usize,
     ) {
+        // seen_forms 为递归栈集合：进入插入、退出移除——防环同时允许
+        // 同一 Form 在不同位置重复绘制时逐次量测
         if depth >= 8 || !self.seen_forms.insert(id) {
             return;
         }
-        let matrix = Self::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
+        let matrix = Self::matrix_of(self.doc, d, b"Matrix").unwrap_or(Mat::I);
         let new_ctm = Mat::mul(matrix, self.ctm);
         let bbox: Option<[f32; 4]> = d
             .get(b"BBox")
             .ok()
-            .and_then(|o| o.as_array().ok())
-            .and_then(|a| nums_at(a, 4))
-            .and_then(|v| v.try_into().ok());
+            .and_then(|o| deref_array(self.doc, o))
+            .and_then(|a| {
+                let vals: Vec<f32> = a.iter().filter_map(|o| deref_num(self.doc, o)).collect();
+                vals.try_into().ok()
+            });
         let form_res = sub_dict(self.doc, d, b"Resources").or(caller_res);
-        let data = match obj.as_stream().ok().and_then(|st| {
-            st.decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
-                .ok()
-        }) {
+        let data = match obj.as_stream().ok().and_then(decompress_stream) {
             Some(data) => data,
-            None => return,
+            None => {
+                self.seen_forms.remove(&id);
+                return;
+            }
         };
         // Form 拥有独立的图形状态，进入前保存、返回后恢复
         let saved = (
             self.ctm,
             self.ctm_stack.len(),
             self.ts_stack.len(),
-            (self.tfs, self.tw, self.tc, self.tz, self.tl, self.font),
+            (
+                self.tfs,
+                self.tw,
+                self.tc,
+                self.tz,
+                self.tl,
+                self.font.clone(),
+            ),
         );
         let mark = self.intervals.len();
         self.ctm = new_ctm;
@@ -1425,6 +1760,7 @@ impl<'a> Walk<'a> {
         (self.tfs, self.tw, self.tc, self.tz, self.tl, self.font) = saved.3;
         self.in_text = false;
         self.tlm = Mat::I;
+        self.tm = Mat::I;
         // 将本 Form 产生的区间裁剪到 BBox 范围（渲染时同样按 BBox 裁剪）
         if let Some(bb) = bbox {
             let corners = [
@@ -1436,11 +1772,12 @@ impl<'a> Walk<'a> {
             let (bx0, bx1) = x_extents(new_ctm, &corners);
             clip_intervals_to_bbox(&mut self.intervals, mark, bx0, bx1);
         }
+        self.seen_forms.remove(&id);
     }
 
     /// Image XObject：单位正方形四角经 Matrix×CTM 后推入 x 区间
     fn emit_image_extent(&mut self, d: &Dictionary) {
-        let img_matrix = Self::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
+        let img_matrix = Self::matrix_of(self.doc, d, b"Matrix").unwrap_or(Mat::I);
         let c = Mat::mul(img_matrix, self.ctm);
         let (min, max) = x_extents(c, &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
         self.intervals.push((min, max));
@@ -1512,7 +1849,8 @@ pub fn rewrite_page<'a>(
 
 /// 重写页面级内容流（传入守卫数据单元格）：下探守卫依赖全文档引用计数与
 /// 逐页 Resources 可达性分析，经 `OnceLock` 跨页共享——首次真正下探时才构建，
-/// 无下探的文档不付构建成本（CLI 并行阶段共享同一单元格，只构建一次）
+/// 无下探的文档不付构建成本（CLI 并行阶段共享同一单元格，只构建一次）。
+/// 字体缓存仅本页内复用（`rewrite_page_with_shared` 可跨页共享）
 pub fn rewrite_page_with_guard<'a>(
     doc: &'a Document,
     content: &[u8],
@@ -1521,7 +1859,41 @@ pub fn rewrite_page_with_guard<'a>(
     cut: f32,
     guard: &'a OnceLock<DescendGuard>,
 ) -> Result<RewriteOutcome, String> {
-    let mut r = Rewriter::new(doc, res, band_left, cut, guard);
+    rewrite_inner(doc, content, res, band_left, cut, guard, None)
+}
+
+/// 同 `rewrite_page_with_guard`，另带文档级共享字体缓存（CLI 并行阶段
+/// 跨页复用字体解析结果；下探子重写器继承同一缓存）
+pub fn rewrite_page_with_shared<'a>(
+    doc: &'a Document,
+    content: &[u8],
+    res: Option<&'a Dictionary>,
+    band_left: f32,
+    cut: f32,
+    guard: &'a OnceLock<DescendGuard>,
+    shared: &Arc<SharedFonts>,
+) -> Result<RewriteOutcome, String> {
+    rewrite_inner(
+        doc,
+        content,
+        res,
+        band_left,
+        cut,
+        guard,
+        Some(shared.clone()),
+    )
+}
+
+fn rewrite_inner<'a>(
+    doc: &'a Document,
+    content: &[u8],
+    res: Option<&'a Dictionary>,
+    band_left: f32,
+    cut: f32,
+    guard: &'a OnceLock<DescendGuard>,
+    shared: Option<Arc<SharedFonts>>,
+) -> Result<RewriteOutcome, String> {
+    let mut r = Rewriter::new(doc, res, band_left, cut, guard, shared);
     let mut ctx = DescentCtx::default();
     match r.run(content, &mut ctx) {
         Some(c) => Ok(RewriteOutcome {
@@ -1543,6 +1915,9 @@ struct DescentCtx {
     scheduled: Vec<(ObjectId, Vec<u8>)>,
 }
 
+/// q/Q 图形状态快照：(CTM, 字号, Tw, Tc, Tz, 行距, 当前字体)
+type QState = (Mat, f32, f32, f32, f32, f32, Option<Arc<FontInfo>>);
+
 struct Rewriter<'a> {
     doc: &'a Document,
     res: Option<&'a Dictionary>,
@@ -1554,14 +1929,16 @@ struct Rewriter<'a> {
     out: Vec<Operation>,
     // 图形状态（q/Q 保存恢复，含字体——Walk 未存字体，此处需存以保证 Q 后字宽正确）
     ctm: Mat,
-    qstack: Vec<(Mat, f32, f32, f32, f32, f32, Option<ObjectId>)>,
+    qstack: Vec<QState>,
     tfs: f32,
     tw: f32,
     tc: f32,
     tz: f32,
     tl: f32,
-    font: Option<ObjectId>,
-    fonts: HashMap<ObjectId, FontInfo>,
+    font: Option<Arc<FontInfo>>,
+    fonts: HashMap<ObjectId, Arc<FontInfo>>,
+    /// 文档级共享字体缓存（None 时仅本地缓存）；子重写器继承父级
+    shared: Option<Arc<SharedFonts>>,
     // 文本状态：tlm = 行矩阵（行首），tm = 文本矩阵（当前字形位置，显示后前移）
     in_text: bool,
     tlm: Mat,
@@ -1593,6 +1970,7 @@ impl<'a> Rewriter<'a> {
         band_left: f32,
         cut: f32,
         guard: &'a OnceLock<DescendGuard>,
+        shared: Option<Arc<SharedFonts>>,
     ) -> Self {
         Rewriter {
             doc,
@@ -1610,6 +1988,7 @@ impl<'a> Rewriter<'a> {
             tl: 0.0,
             font: None,
             fonts: HashMap::new(),
+            shared,
             in_text: false,
             tlm: Mat::I,
             tm: Mat::I,
@@ -1631,7 +2010,7 @@ impl<'a> Rewriter<'a> {
     }
 
     fn run(&mut self, data: &[u8], ctx: &mut DescentCtx) -> Option<Content> {
-        let mut tk = Tok { data, pos: 0 };
+        let mut tk = Tok::new(data);
         let mut operands: Vec<Val> = Vec::new();
         loop {
             match tk.next_item() {
@@ -1648,6 +2027,14 @@ impl<'a> Rewriter<'a> {
                 }
                 None => break,
             }
+        }
+        // next_item 的 None 兼表 EOF 与词法错误：遇错时剩余操作已被丢弃，
+        // 必须回退而非以处理前缀冒充成功
+        if tk.error {
+            self.note_reason(
+                "内容流词法错误（未闭合字符串/畸形数值/孤立分隔符等），无法安全重写".into(),
+            );
+            return None;
         }
         if self.in_text {
             self.note_reason("BT 未闭合".into());
@@ -1748,7 +2135,13 @@ impl<'a> Rewriter<'a> {
         match op {
             "q" => {
                 self.qstack.push((
-                    self.ctm, self.tfs, self.tw, self.tc, self.tz, self.tl, self.font,
+                    self.ctm,
+                    self.tfs,
+                    self.tw,
+                    self.tc,
+                    self.tz,
+                    self.tl,
+                    self.font.clone(),
                 ));
                 self.emit(op, args);
                 true
@@ -1784,7 +2177,7 @@ impl<'a> Rewriter<'a> {
     fn exec_text(&mut self, op: &str, args: &[Val]) -> bool {
         match op {
             "ET" => {
-                self.out.extend(self.block.drain(..));
+                self.out.append(&mut self.block);
                 self.out.push(Operation::new("ET", vec![]));
                 self.in_text = false;
                 true
@@ -1825,10 +2218,10 @@ impl<'a> Rewriter<'a> {
                     ("TJ", Some(Val::Arr(items))) => Some(self.tj_advance(items)),
                     _ => None,
                 };
-                if let Some(a) = adv {
-                    if !self.check_and_advance(a, invisible) {
-                        return false;
-                    }
+                if let Some(a) = adv
+                    && !self.check_and_advance(a, invisible)
+                {
+                    return false;
                 }
                 self.block.push(self.op_from(op, args));
                 true
@@ -2125,7 +2518,7 @@ impl<'a> Rewriter<'a> {
                 };
                 let pts: Vec<(f32, f32)> = (0..n)
                     .map(|i| (Walk::num(args, i * 2), Walk::num(args, i * 2 + 1)))
-                    .filter_map(|(a, b)| a.zip(b).map(|(x, y)| (x, y)))
+                    .filter_map(|(a, b)| a.zip(b))
                     .collect();
                 if let Some(c) = self.cur.as_mut() {
                     c.pts.extend(pts);
@@ -2216,49 +2609,61 @@ impl<'a> Rewriter<'a> {
         true
     }
 
-    /// Do：Form 用临时 Walk 量测真实墨迹范围（与空白检测同口径），Image 按单位正方形
+    /// Do：Form 用临时 Walk 量测真实墨迹范围（与空白检测同口径），Image 按单位正方形。
+    /// 无法分类时一律回退（不原样发射）：名称缺失/无 Resources/条目未找到/非
+    /// 字典/未知子类型时，原样发射的右侧 XObject 不会被平移、墨迹留在移除带内
     fn exec_do(&mut self, args: &[Val], ctx: &mut DescentCtx) -> bool {
         let name = match args.last() {
             Some(Val::Name(n)) => n.clone(),
             _ => {
-                self.emit("Do", args);
-                return true;
+                self.note_reason("Do 操作符缺名称操作数，无法分类".into());
+                return false;
             }
         };
+        let name_str = String::from_utf8_lossy(&name).into_owned();
         let res = match self.res {
             Some(r) => r,
             None => {
-                self.emit("Do", args);
-                return true;
+                self.note_reason(format!("XObject「{name_str}」无可用 Resources，无法分类"));
+                return false;
             }
         };
         let (fid, obj) = match find_xobject(self.doc, res, &name) {
             Some(x) => x,
             None => {
-                self.emit("Do", args);
-                return true;
+                self.note_reason(format!(
+                    "XObject「{name_str}」未在 Resources 中找到，无法分类"
+                ));
+                return false;
             }
         };
         let d = match obj_dict(obj) {
             Some(d) => d,
             None => {
-                self.emit("Do", args);
-                return true;
+                self.note_reason(format!("XObject「{name_str}」不是字典或流，无法分类"));
+                return false;
             }
         };
         let subtype = d.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
         match subtype {
-            Some(s) if s == b"Form" => self.do_form(fid, obj, d, args, ctx),
+            Some(s) if s == b"Form" => match fid {
+                Some(fid) => self.do_form(fid, obj, d, args, ctx),
+                None => {
+                    // 内联字典条目无流本体可量测/下探
+                    self.note_reason(format!("XObject「{name_str}」为内联 Form，无法分类"));
+                    false
+                }
+            },
             Some(s) if s == b"Image" => {
-                let matrix = Walk::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
+                let matrix = Walk::matrix_of(self.doc, d, b"Matrix").unwrap_or(Mat::I);
                 let c = Mat::mul(matrix, self.ctm);
                 let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
                 let (lo, hi) = x_extents(c, &corners);
                 self.emit_shifted(args, lo, hi)
             }
             _ => {
-                self.emit("Do", args);
-                true
+                self.note_reason(format!("XObject「{name_str}」子类型未知，无法分类"));
+                false
             }
         }
     }
@@ -2271,16 +2676,13 @@ impl<'a> Rewriter<'a> {
         args: &[Val],
         ctx: &mut DescentCtx,
     ) -> bool {
-        let matrix = Walk::matrix_of(d, b"Matrix").unwrap_or(Mat::I);
+        let matrix = Walk::matrix_of(self.doc, d, b"Matrix").unwrap_or(Mat::I);
         let combined = Mat::mul(matrix, self.ctm);
-        let data = match obj.as_stream().ok().and_then(|st| {
-            st.decompressed_content_with_limit(MAX_STREAM_DECOMPRESS)
-                .ok()
-        }) {
+        let data = match obj.as_stream().ok().and_then(decompress_stream) {
             Some(data) => data,
             None => {
-                self.emit("Do", args);
-                return true;
+                self.note_reason("Form XObject 流解压失败（损坏或超限），无法分类".into());
+                return false;
             }
         };
         // Form 墨迹量测与下探所用 Resources：Form 自身 /Resources 优先，缺失时
@@ -2289,15 +2691,25 @@ impl<'a> Rewriter<'a> {
         // 也移不了位（下探后原样发射、右栏墨迹留在带内）
         let form_res = sub_dict(self.doc, d, b"Resources").or(self.res);
         // 以 Form 自身墨迹范围分类；文本状态与第一遍一致传入，保证度量口径相同
-        let mut w = Walk::new(self.doc);
+        let mut w = Walk::with_shared(self.doc, self.shared.clone());
         w.ctm = combined;
         w.tfs = self.tfs;
         w.tw = self.tw;
         w.tc = self.tc;
         w.tz = self.tz;
         w.tl = self.tl;
-        w.font = self.font;
+        w.tlm = self.tlm;
+        w.tm = self.tm;
+        w.font = self.font.clone();
+        w.fonts = self.fonts.clone();
         w.walk(&data, form_res, 0);
+        // 子 Walk 新解析的字体回传父缓存：同一 Form 反复量测、后续页内
+        // Form 共享字体时不再重复解析 /W（不回传则每次 do_form 都从
+        // 父级克隆的缓存起步，Form 内字体每次重建——homlp 曾多付
+        // 2 万多次字体构建）
+        for (k, v) in w.fonts {
+            self.fonts.entry(k).or_insert(v);
+        }
         if w.intervals.is_empty() {
             // Form 无墨迹：无内容可移，原样通过
             self.emit("Do", args);
@@ -2354,15 +2766,29 @@ impl<'a> Rewriter<'a> {
         ctx.path.push(fid);
         // 子重写器：从 Form 局部坐标出发（Form Matrix × 当前 CTM），文本状态
         // 继承，保证度量口径与第一遍及本层一致
-        let mut child = Rewriter::new(self.doc, form_res, self.band_left, self.cut, self.guard);
+        let mut child = Rewriter::new(
+            self.doc,
+            form_res,
+            self.band_left,
+            self.cut,
+            self.guard,
+            self.shared.clone(),
+        );
         child.ctm = combined;
         child.tfs = self.tfs;
         child.tw = self.tw;
         child.tc = self.tc;
         child.tz = self.tz;
         child.tl = self.tl;
-        child.font = self.font;
+        child.tlm = self.tlm;
+        child.tm = self.tm;
+        child.font = self.font.clone();
+        child.fonts = self.fonts.clone();
         let child_out = child.run(data, ctx);
+        // 子重写器新解析的字体回传父缓存（口径同 do_form）
+        for (k, v) in child.fonts {
+            self.fonts.entry(k).or_insert(v);
+        }
         ctx.path.pop();
         match child_out {
             Some(content) => {
@@ -2468,16 +2894,22 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    /// 字体解析（Resources 用页面级 self.res；口径见 resolve_font_id）
+    /// 字体解析（Resources 用页面级 self.res；口径见 resolve_font）
     fn resolve_font(&mut self, name: &[u8]) {
-        if let Some(id) = resolve_font_id(self.doc, self.res, name, &mut self.fonts) {
-            self.font = Some(id);
+        if let Some(info) = resolve_font(
+            self.doc,
+            self.res,
+            name,
+            &mut self.fonts,
+            self.shared.as_deref(),
+        ) {
+            self.font = Some(info);
         }
     }
 
     /// 当前字体信息
     fn font_info(&self) -> Option<&FontInfo> {
-        self.font.and_then(|id| self.fonts.get(&id))
+        self.font.as_deref()
     }
 
     /// TJ 数组的总 advance（口径见 tj_advance 自由函数）
@@ -2582,9 +3014,27 @@ pub fn shift_path_op(op: &mut Operation, w: (f32, f32)) {
 
 // ===================== 页面重建辅助函数（自 main.rs 迁入，行为不变） =====================
 
+/// 解析命令行宽度参数：须为大于 0 的有限数值（`NaN`/`inf`/负值一律拒绝，
+/// 否则会经 `f32::min` 退化为最窄空白或绕过收敛检查）
+pub fn parse_gap_width(s: &str) -> Result<f32, String> {
+    let w: f32 = s
+        .parse()
+        .map_err(|_| format!("空白宽度必须是数字（收到「{}」）", s))?;
+    if !w.is_finite() || w <= 0.0 {
+        return Err(format!("空白宽度必须是大于 0 的有限数值（收到「{}」）", s));
+    }
+    Ok(w)
+}
+
 /// 收敛实际移除宽度：不超过所有页最小空白宽度；cut<=1 时 Err
 /// 返回 (实际 cut, 最小检测到的空白宽；无任何 gap 页时为 f32::INFINITY)
 pub fn compute_cut(gaps: &[Option<(f32, f32)>], gap_width: f32) -> Result<(f32, f32), String> {
+    if !gap_width.is_finite() || gap_width <= 0.0 {
+        return Err(format!(
+            "空白宽度必须是大于 0 的有限数值（收到 {}）",
+            gap_width
+        ));
+    }
     let min_detected = gaps
         .iter()
         .copied()
@@ -2732,12 +3182,24 @@ pub fn register_form_xobject(
         d.set("Resources", Object::Reference(resources_id));
     }
 
-    // 在 Resources 中添加 XObject 条目
-    if let Ok(Object::Dictionary(res_dict)) = doc.get_object_mut(resources_id) {
-        let mut xobjects = match res_dict.get(b"XObject") {
+    // 在 Resources 中添加 XObject 条目（先不可变读取既有 /XObject 再写回，
+    // 避免可变借用冲突）
+    let existing_xobjects = match doc.get_object(resources_id) {
+        Ok(Object::Dictionary(res_dict)) => match res_dict.get(b"XObject") {
             Ok(Object::Dictionary(xo)) => xo.clone(),
+            // 既有 /XObject 可能为间接引用：解引用克隆既有条目再并入新条目
+            // （直接以 Dictionary::new() 兜底会丢弃全部既有 XObject 条目）
+            Ok(Object::Reference(id)) => match doc.get_object(*id) {
+                Ok(Object::Dictionary(xo)) => xo.clone(),
+                Ok(Object::Stream(s)) => s.dict.clone(),
+                _ => Dictionary::new(),
+            },
             _ => Dictionary::new(),
-        };
+        },
+        _ => Dictionary::new(),
+    };
+    if let Ok(Object::Dictionary(res_dict)) = doc.get_object_mut(resources_id) {
+        let mut xobjects = existing_xobjects;
         xobjects.set(form_name.to_vec(), Object::Reference(form_id));
         res_dict.set("XObject", Object::Dictionary(xobjects));
     }
@@ -2802,7 +3264,15 @@ pub fn build_crop_content(
     }
 }
 
-/// 替换页面 Contents/MediaBox/CropBox（CropBox 仅当已存在），删除 TrimBox/BleedBox/ArtBox
+/// 替换页面 Contents/MediaBox，并处理 CropBox/TrimBox/BleedBox/ArtBox 的
+/// 继承与收窄：MediaBox 收窄后，继承的 CropBox 若不处理，阅读器仍按旧框
+/// 显示、右部出现空白——故先读取页本地与祖先框（不可变阶段），再写回
+/// （可变阶段）：
+/// - CropBox：页本地或继承任一存在 → 写页本地收窄版（x_max 钳制到新
+///   MediaBox 右缘，其余三边保留原值；原实现会把窄 CropBox 撑回整幅）
+/// - TrimBox/BleedBox/ArtBox：页本地存在 → 删除；仅继承存在且 x_max 超出
+///   新右缘 → 写页本地收窄版（防继承框超出新页框）；已在新页框内则不动
+#[allow(clippy::too_many_arguments)]
 pub fn update_page_boxes(
     doc: &mut Document,
     page_id: ObjectId,
@@ -2813,6 +3283,34 @@ pub fn update_page_boxes(
     y2: f32,
     cut: f32,
 ) {
+    let new_right = x2 - cut;
+    // 不可变阶段：收集页本地框与继承框
+    let page_dict = match doc.get_object(page_id) {
+        Ok(Object::Dictionary(d)) => d.clone(),
+        _ => return,
+    };
+    let crop_box = get_page_box(doc, &page_dict, page_id, b"CropBox");
+    let mut inherited_other: Vec<(&[u8], [f32; 4])> = Vec::new();
+    for key in [b"TrimBox".as_slice(), b"BleedBox", b"ArtBox"] {
+        let Some(o) = ancestor_inherit(doc, &page_dict, key) else {
+            continue;
+        };
+        let Some(arr) = deref_array(doc, o) else {
+            continue;
+        };
+        let vals: Vec<f32> = arr.iter().filter_map(|e| deref_num(doc, e)).collect();
+        if let Ok(v) = vals.try_into() {
+            inherited_other.push((key, v));
+        }
+    }
+    let clamp = |b: [f32; 4]| -> Object {
+        Object::Array(vec![
+            num_to_obj(b[0]),
+            num_to_obj(b[1]),
+            num_to_obj(b[2].min(new_right)),
+            num_to_obj(b[3]),
+        ])
+    };
     if let Ok(Object::Dictionary(d)) = doc.get_object_mut(page_id) {
         d.set("Contents", Object::Reference(new_content_id));
         d.set(
@@ -2820,23 +3318,20 @@ pub fn update_page_boxes(
             Object::Array(vec![
                 num_to_obj(x1),
                 num_to_obj(y1),
-                num_to_obj(x2 - cut),
+                num_to_obj(new_right),
                 num_to_obj(y2),
             ]),
         );
-        if d.has(b"CropBox") {
-            d.set(
-                "CropBox",
-                Object::Array(vec![
-                    num_to_obj(x1),
-                    num_to_obj(y1),
-                    num_to_obj(x2 - cut),
-                    num_to_obj(y2),
-                ]),
-            );
+        if let Some(cb) = crop_box {
+            d.set("CropBox", clamp(cb));
         }
-        d.remove(b"TrimBox");
-        d.remove(b"BleedBox");
-        d.remove(b"ArtBox");
+        for key in [b"TrimBox".as_slice(), b"BleedBox", b"ArtBox"] {
+            d.remove(key);
+        }
+        for (key, b) in inherited_other {
+            if b[2] > new_right {
+                d.set(key, clamp(b));
+            }
+        }
     }
 }

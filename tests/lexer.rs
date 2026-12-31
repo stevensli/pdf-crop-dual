@@ -6,10 +6,7 @@ mod common;
 use pdf_crop_dual::{Item, Parsed, Tok, Val};
 
 fn items(data: &str) -> Vec<Item> {
-    let mut tk = Tok {
-        data: data.as_bytes(),
-        pos: 0,
-    };
+    let mut tk = Tok::new(data.as_bytes());
     let mut out = Vec::new();
     while let Some(it) = tk.next_item() {
         out.push(it);
@@ -18,10 +15,7 @@ fn items(data: &str) -> Vec<Item> {
 }
 
 fn parse(data: &str) -> Parsed {
-    let mut tk = Tok {
-        data: data.as_bytes(),
-        pos: 0,
-    };
+    let mut tk = Tok::new(data.as_bytes());
     tk.parse_val()
 }
 
@@ -112,7 +106,7 @@ fn 十六进制串() {
     assert!(matches!(parse("<4849>"), Parsed::Val(Val::Str(s)) if s == b"HI"));
     assert!(matches!(parse("<48 49>"), Parsed::Val(Val::Str(s)) if s == b"HI"));
     // 奇数位补 0：4 → "40" → 0x40
-    assert!(matches!(parse("<4>"), Parsed::Val(Val::Str(s)) if s == &[0x40]));
+    assert!(matches!(parse("<4>"), Parsed::Val(Val::Str(s)) if s == [0x40]));
     assert!(matches!(parse("<zz>"), Parsed::Err));
 }
 
@@ -170,7 +164,7 @@ fn 混合流顺序() {
 #[test]
 fn 内联图像BI_ID_EI() {
     let data = b"BI << /Width 1 /Length 4 >> ID\nwxyz\nEI S";
-    let mut tk = Tok { data, pos: 0 };
+    let mut tk = Tok::new(data);
     assert!(matches!(tk.next_item(), Some(Item::Op(ref o)) if o == "BI"));
     assert!(tk.handle_inline_image());
     assert!(matches!(tk.next_item(), Some(Item::Op(ref o)) if o == "S"));
@@ -179,22 +173,67 @@ fn 内联图像BI_ID_EI() {
 #[test]
 fn 内联图像CRLF变体() {
     let data = b"BI << /Length 4 >> ID\r\nwxyz\r\nEI";
-    let mut tk = Tok { data, pos: 0 };
+    let mut tk = Tok::new(data);
     assert!(matches!(tk.next_item(), Some(Item::Op(ref o)) if o == "BI"));
     assert!(tk.handle_inline_image());
     assert!(tk.next_item().is_none());
 }
 
 #[test]
+fn 孤立分隔符是错误且不崩溃不死循环() {
+    // 回归：`{`/`}`/`)`/`]` 等落入裸词分支时 read_word 不推进位置返回
+    // 空 Vec，旧实现在 next_item 无条件递归直至栈溢出、parse_array 死循环
+    for s in [
+        "{",
+        "}",
+        ")",
+        "]",
+        ">",
+        "{ 0 0 10 10 re f",
+        "} 1",
+        "] 2",
+        "//",
+    ] {
+        assert!(matches!(parse(s), Parsed::Err), "输入 {s:?} 应为 Err");
+        // items() 必须终止：遇错即停（不崩溃、不死循环）
+        assert!(items(s).is_empty(), "输入 {s:?} 应终止于首个错误");
+    }
+    // 数组内孤立分隔符：parse_array 返回 None → 整体 Err
+    assert!(matches!(parse("[{ 1]"), Parsed::Err));
+    // 字典键位置孤立分隔符：skip_dict 须终止并返回 false
+    assert!(matches!(parse("<< { /A 1 >>"), Parsed::Err));
+    // 字典值位置孤立分隔符：skip_value 消费一字节保证进度，整体终止
+    let v = items("<< /A { >> 1");
+    assert_eq!(v.len(), 1, "跳过畸形字典后应继续解析后续操作数");
+    assert!(is_num(val(&v[0]), 1.0));
+    // 内联图像字典内孤立分隔符：inline_image_length 返回 None
+    let mut tk = Tok::new(b"<< /Length { >> ID\nwxyz EI");
+    assert!(tk.inline_image_length().is_none());
+}
+
+#[test]
+fn EOF不置错误标记() {
+    // next_item 对 EOF 与词法错误都返回 None，error 标记只在真错误时置位
+    let mut tk = Tok::new(b"1 2");
+    assert!(matches!(tk.next_item(), Some(Item::Val(Val::Num(n))) if n == 1.0));
+    assert!(matches!(tk.next_item(), Some(Item::Val(Val::Num(n))) if n == 2.0));
+    assert!(tk.next_item().is_none());
+    assert!(!tk.error, "正常 EOF 不应置错误标记");
+    let mut tk = Tok::new(b"1.2.3");
+    assert!(tk.next_item().is_none());
+    assert!(tk.error, "畸形数值应置错误标记");
+}
+
+#[test]
 fn 内联图像损坏() {
     // 缺 EI
     let data = b"BI << /Length 4 >> ID\nwxyz\nXX";
-    let mut tk = Tok { data, pos: 0 };
+    let mut tk = Tok::new(data);
     let _ = tk.next_item();
     assert!(!tk.handle_inline_image());
     // Length 越界
     let data = b"BI << /Length 100 >> ID\nwxyz EI";
-    let mut tk = Tok { data, pos: 0 };
+    let mut tk = Tok::new(data);
     let _ = tk.next_item();
     assert!(!tk.handle_inline_image());
 }

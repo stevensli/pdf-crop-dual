@@ -2,12 +2,13 @@ use anyhow::{Context, Result};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use rayon::prelude::*;
 use std::env;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use pdf_crop_dual::{
-    DescendGuard, PageOutcome, PageOutcomeKind, Walk, build_crop_content, build_form_stream,
-    build_summary, compute_cut, detect_gap, get_mediabox, get_resources, page_resources_dict,
-    register_form_xobject, rewrite_page_with_guard, update_page_boxes,
+    DescendGuard, PageOutcome, PageOutcomeKind, SharedFonts, Walk, build_crop_content,
+    build_form_stream, build_summary, compute_cut, detect_gap, get_mediabox, get_page_box,
+    get_resources, page_content_decoded, page_resources_dict, parse_gap_width,
+    register_form_xobject, rewrite_page_with_shared, update_page_boxes,
 };
 
 fn main() {
@@ -34,10 +35,12 @@ fn run() -> Result<()> {
     // ---------- 第一遍：扫描每页内容，检测真实中间空白（rayon 并行，只读） ----------
     // 各页扫描相互独立且只读共享 &Document（lopdf 的 Document 为纯数据容器，自动
     // Sync）；每页的日志行先收集，全部完成后按页序输出，保证与串行运行输出一致
+    // 文档级共享字体缓存：两遍并行阶段共享，避免每页重复解析字体 /W 表
+    let shared_fonts: Arc<SharedFonts> = Arc::new(SharedFonts::new());
     let page_list: Vec<(u32, ObjectId)> = pages.iter().map(|(&n, &id)| (n, id)).collect();
     let scans: Vec<ScanResult> = page_list
         .par_iter()
-        .map(|&(page_num, page_id)| scan_page(&doc, page_num, page_id))
+        .map(|&(page_num, page_id)| scan_page(&doc, page_num, page_id, &shared_fonts))
         .collect();
     for s in &scans {
         emit_logs(&s.logs);
@@ -63,7 +66,10 @@ fn run() -> Result<()> {
     let guard = OnceLock::new();
     let plan_results: Vec<Option<PlanResult>> = scans
         .par_iter()
-        .map(|s| s.plan.map(|p| plan_page(&doc, &p, cut, &guard)))
+        .map(|s| {
+            s.plan
+                .map(|p| plan_page(&doc, &p, cut, &guard, &shared_fonts))
+        })
         .collect();
 
     // ---------- 第二遍阶段二：按页序串行写回文档 ----------
@@ -87,9 +93,15 @@ fn run() -> Result<()> {
         outcomes.push(apply_page(&mut doc, &pr.plan, work, cut));
     }
 
-    // 压缩并保存
+    // 压缩并经临时文件原子保存：直接覆盖输出路径时中途失败会丢失原文件
+    // （输入=输出时尤甚）；先写同目录临时文件再 rename，失败时清理临时文件
     doc.compress();
-    doc.save(&output_path)
+    let tmp_path = format!("{}.tmp-{}", output_path, std::process::id());
+    if let Err(e) = doc.save(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("保存 PDF 失败: {output_path}"));
+    }
+    std::fs::rename(&tmp_path, &output_path)
         .with_context(|| format!("保存 PDF 失败: {output_path}"))?;
 
     println!("完成！输出文件: {}", output_path);
@@ -102,15 +114,16 @@ fn run() -> Result<()> {
 fn parse_args() -> Result<(String, String, f32)> {
     let args: Vec<String> = env::args().collect();
     if args.len() != 4 {
-        eprintln!("用法: {} <输入.pdf> <输出.pdf> <要裁剪掉的空白宽度>", args[0]);
+        eprintln!(
+            "用法: {} <输入.pdf> <输出.pdf> <要裁剪掉的空白宽度>",
+            args[0]
+        );
         eprintln!("  要裁剪掉的空白宽度: 要移除的空白带宽度（PDF 点单位，如 80）");
         eprintln!("  程序会自动检测每页真实空白的位置；指定宽度超过实际空白时自动收敛为实际值");
         eprintln!("  示例: {} input-dual.pdf output.pdf 80", args[0]);
         std::process::exit(1);
     }
-    let gap_width: f32 = args[3]
-        .parse()
-        .with_context(|| format!("空白宽度必须是数字（收到「{}」）", args[3]))?;
+    let gap_width = parse_gap_width(&args[3]).map_err(anyhow::Error::msg)?;
     Ok((args[1].clone(), args[2].clone(), gap_width))
 }
 
@@ -176,7 +189,12 @@ struct ScanResult {
 
 /// 第一遍扫描单页（只读，可跨页并行）；页对象/MediaBox 失败时 plan 为 None，
 /// 缺 Resources 时返回 gap=None 的正常计划（不打错误消息）
-fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
+fn scan_page(
+    doc: &Document,
+    page_num: u32,
+    page_id: ObjectId,
+    shared_fonts: &Arc<SharedFonts>,
+) -> ScanResult {
     let mut logs = Vec::new();
     let page_obj = match doc.get_object(page_id) {
         Ok(o) => o,
@@ -221,12 +239,32 @@ fn scan_page(doc: &Document, page_num: u32, page_id: ObjectId) -> ScanResult {
 
     let (gap, blank) = match page_resources_dict(doc, page_dict, page_id) {
         Some(res) => {
-            let content = doc.get_page_content(page_id);
-            let mut walker = Walk::new(doc);
+            // 严格解码：解压失败的页剔除（lopdf 的 get_page_content 会静默
+            // 回退为原始压缩字节，Walk 量测不到墨迹、回退路径还会封装
+            // 不可渲染的压缩流）
+            let content = match page_content_decoded(doc, page_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    let reason = format!("页面内容流解码失败: {}", e);
+                    logs.push(LogLine::Err(format!("跳过第 {} 页：{}", page_num, reason)));
+                    return ScanResult {
+                        page_num,
+                        plan: None,
+                        skip_reason: Some(reason),
+                        logs,
+                    };
+                }
+            };
+            let mut walker = Walk::with_shared(doc, Some(shared_fonts.clone()));
             walker.walk(&content, Some(res), 0);
             // 空白页（无任何墨迹）单独措辞，不与「有内容但未检测到清晰空白」混淆
             let blank = walker.intervals.is_empty();
-            let g = detect_gap(&walker.intervals, x1, x2);
+            // 检测基准用可见页框：CropBox（页本地或继承）优先于 MediaBox，
+            // CropBox 比 MediaBox 窄时以 MediaBox 中线判定会错位
+            let (dx1, dx2) = get_page_box(doc, page_dict, page_id, b"CropBox")
+                .map(|b| (b[0], b[2]))
+                .unwrap_or((x1, x2));
+            let g = detect_gap(&walker.intervals, dx1, dx2);
             match g {
                 Some((l, r)) => logs.push(LogLine::Out(format!(
                     "第 {} 页：检测到中间空白 [{:.1}, {:.1}]（宽 {:.1} pt）",
@@ -306,6 +344,7 @@ fn plan_page(
     plan: &PagePlan,
     cut: f32,
     guard: &OnceLock<DescendGuard>,
+    shared_fonts: &Arc<SharedFonts>,
 ) -> PlanResult {
     let mut logs = Vec::new();
     let PagePlan {
@@ -363,8 +402,20 @@ fn plan_page(
         }
     };
 
-    // 获取原始页面内容流（已解码合并）与 Resources（字体、图片等）
-    let original_content = doc.get_page_content(page_id);
+    // 获取原始页面内容流（已解码合并）与 Resources（字体、图片等）；
+    // 扫描阶段已严格解码通过，此处失败仅为防御——按跳过处理而非封装坏流
+    let original_content = match page_content_decoded(doc, page_id) {
+        Ok(c) => c,
+        Err(e) => {
+            let detail = format!("页面内容流解码失败: {}", e);
+            logs.push(LogLine::Err(format!("  跳过：{}", detail)));
+            return PlanResult {
+                plan: *plan,
+                logs,
+                work: Ok(PageWork::Skipped { detail }),
+            };
+        }
+    };
     let resources = match get_resources(doc, &page_dict, page_id) {
         Ok(r) => r,
         Err(e) => {
@@ -380,7 +431,15 @@ fn plan_page(
 
     if gap.is_some() {
         let res_dict = page_resources_dict(doc, &page_dict, page_id);
-        match rewrite_page_with_guard(doc, &original_content, res_dict, band_left, cut, guard) {
+        match rewrite_page_with_shared(
+            doc,
+            &original_content,
+            res_dict,
+            band_left,
+            cut,
+            guard,
+            shared_fonts,
+        ) {
             Ok(outcome) => {
                 if !outcome.form_updates.is_empty() {
                     logs.push(LogLine::Out(format!(

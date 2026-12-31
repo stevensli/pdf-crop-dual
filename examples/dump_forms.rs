@@ -44,29 +44,29 @@ fn show_form(doc: &Document, name: &str, obj: &Object, maxb: usize, depth: usize
         println!("{}    {}", indent, line);
     }
     // 内层 XObject
-    if let Ok(Object::Dictionary(d2)) = d.get(b"Resources") {
-        if let Ok(Object::Dictionary(xo2)) = d2.get(b"XObject") {
-            for (n2, o2) in xo2.iter() {
-                let n2s = String::from_utf8_lossy(n2);
-                let o2 = match o2 {
-                    Object::Reference(id) => doc.get_object(*id).unwrap(),
-                    o => o,
-                };
-                if depth < 1 {
-                    show_form(doc, &n2s, o2, maxb / 2, depth + 1);
-                } else if let Some(d3) = match o2 {
-                    Object::Stream(s) => Some(&s.dict),
-                    Object::Dictionary(d3) => Some(d3),
-                    _ => None,
-                } {
-                    println!(
-                        "{}  == /{} BBox={:?} Matrix={:?}",
-                        indent,
-                        n2s,
-                        d3.get(b"BBox").ok(),
-                        d3.get(b"Matrix").ok()
-                    );
-                }
+    if let Ok(Object::Dictionary(d2)) = d.get(b"Resources")
+        && let Ok(Object::Dictionary(xo2)) = d2.get(b"XObject")
+    {
+        for (n2, o2) in xo2.iter() {
+            let n2s = String::from_utf8_lossy(n2);
+            let o2 = match o2 {
+                Object::Reference(id) => doc.get_object(*id).unwrap(),
+                o => o,
+            };
+            if depth < 1 {
+                show_form(doc, &n2s, o2, maxb / 2, depth + 1);
+            } else if let Some(d3) = match o2 {
+                Object::Stream(s) => Some(&s.dict),
+                Object::Dictionary(d3) => Some(d3),
+                _ => None,
+            } {
+                println!(
+                    "{}  == /{} BBox={:?} Matrix={:?}",
+                    indent,
+                    n2s,
+                    d3.get(b"BBox").ok(),
+                    d3.get(b"Matrix").ok()
+                );
             }
         }
     }
